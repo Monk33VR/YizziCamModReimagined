@@ -267,7 +267,7 @@ namespace YizziCamModV2.Comps
                 if (specOffsetOpen) boxHeight += 40f;
                 if (CameraController.Instance.fpvClipping) boxHeight += 36f;
 
-                GUI.Box(new Rect(25f, y, 185f, boxHeight), "Yizzi's Camera Mod", boxStyle);
+                GUI.Box(new Rect(25f, y, 185f, boxHeight), "YizziCamModReimagined", boxStyle);
                 y += 24f;
 
                 if (GUI.Button(new Rect(35f, y, 165f, 22f), "FreeCam"))

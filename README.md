@@ -7,7 +7,9 @@ Camera Mod with in-game UI!
 ### *Download & Install:*
 1. Install [BepInEx](https://github.com/BepInEx/BepInEx) for Gorilla Tag.
 2. Download the latest release from the [Releases page](https://github.com/Monk33VR/YizziCamModReimagined/releases).
-3. Put the **`YizziCamModReimagend`** folder into `Gorilla Tag\BepInEx\plugins`.
+3. Unzip **`YizziCamModReimagend.zip`** and put the **`YizziCamModReimagend`** folder into `Gorilla Tag\BepInEx\plugins`.
+
+> **Just want the DLL?** `YizziCamModReimagend.dll` is attached to each release too — drop it into `plugins` and it works, except the Music / Now Playing page (that needs the `YizziNowPlaying` helper from the zip). The mod still creates its `YizziCamModReimagend` folder for profiles and settings.
 
 Everything the mod uses lives in that one folder:
 ```
@@ -79,6 +81,6 @@ BepInEx\plugins\YizziCamModReimagend\
 # *Disclaimers:*
 * **This product is not affiliated with Gorilla Tag or Another Axiom LLC and is not endorsed or otherwise sponsored by Another Axiom LLC. Portions of the materials contained herein are property of Another Axiom LLC. ©2021 Another Axiom LLC.**
 
-* **Made by @Yizzi. Continued/fixed by Monk33.**
+* **Maintained by Monk33.**
 
 * **If you find any bugs, report them to Monk33.**

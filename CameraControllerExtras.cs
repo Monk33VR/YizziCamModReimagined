@@ -1031,33 +1031,23 @@ namespace YizziCamModV2
 
             var credit = Instantiate(madeBy.gameObject, madeBy.transform.parent, false).GetComponent<Text>();
             credit.name = "MonkCreditText";
-            madeBy.resizeTextForBestFit = false;
             credit.resizeTextForBestFit = false;
             credit.fontSize             = madeBy.fontSize;
             credit.text                 = "CONTINUE/FIX BY MONK33";
             credit.horizontalOverflow   = HorizontalWrapMode.Overflow;
             credit.verticalOverflow     = VerticalWrapMode.Overflow;
 
-            // MADE BY sits in the bottom-right corner of the Misc canvas. The one-line credit
-            // (same font size) is wider than that box, so both lines are right-aligned a little
-            // in from the tablet edge and the credit grows left into the empty bottom-centre.
-            madeBy.horizontalOverflow = HorizontalWrapMode.Overflow;
-            madeBy.verticalOverflow   = VerticalWrapMode.Overflow;
-            madeBy.alignment          = TextAnchor.UpperRight;
-            credit.alignment          = TextAnchor.UpperRight;
-            // In the prefab MADE BY sits behind the canvas plane (z +0.022, other texts are at
+            // The credit replaces the prefab's "MADE BY @YIZZI." line in the bottom-right corner
+            // of the Misc canvas. It's wider than that box, so it's right-aligned a little in
+            // from the tablet edge and grows left into the empty bottom-centre.
+            credit.alignment = TextAnchor.UpperRight;
+            // In the prefab that text sits behind the canvas plane (z +0.022, other texts are at
             // -0.037), so longer text disappears into the tablet body.
-            foreach (var t in new[] { madeBy, credit })
-            {
-                var lp = t.rectTransform.localPosition;
-                t.rectTransform.localPosition = new Vector3(lp.x, lp.y, -0.037f);
-            }
-            var edgeMargin = new Vector2(-0.04f, 0.03f);
-            credit.rectTransform.anchoredPosition += edgeMargin;
+            var lp = credit.rectTransform.localPosition;
+            credit.rectTransform.localPosition = new Vector3(lp.x, lp.y, -0.037f);
+            credit.rectTransform.anchoredPosition += new Vector2(-0.04f, 0.03f);
 
-            // Credit takes MADE BY's spot at the bottom; MADE BY moves up one line.
-            float lineUnits = madeBy.fontSize * 1.15f * Mathf.Max(madeBy.lineSpacing, 0.5f);
-            madeBy.rectTransform.anchoredPosition += edgeMargin + new Vector2(0f, lineUnits * madeBy.rectTransform.localScale.y);
+            madeBy.gameObject.SetActive(false);
         }
     }
 }
