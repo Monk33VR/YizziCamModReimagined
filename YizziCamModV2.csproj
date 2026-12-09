@@ -173,6 +173,31 @@
     </EmbeddedResource>
   </ItemGroup>
 
+  <!-- The YizziNowPlaying helper is published, zipped and embedded into the DLL;
+       NowPlayingInstaller unpacks it into the mod folder at runtime. -->
+  <PropertyGroup>
+    <_NpDir>$(MSBuildThisFileDirectory)obj\nowplaying\</_NpDir>
+    <_NpPublishDir>$(_NpDir)publish\</_NpPublishDir>
+    <_NpZip>$(_NpDir)YizziNowPlaying.zip</_NpZip>
+  </PropertyGroup>
+  <Target Name="PackNowPlayingHelper" BeforeTargets="BeforeBuild"
+          Inputs="@(_NpSources);$(MSBuildThisFileDirectory)NowPlayingHelper\NowPlayingHelper.csproj"
+          Outputs="$(_NpZip)"
+          DependsOnTargets="_CollectNowPlayingSources">
+    <RemoveDir Directories="$(_NpPublishDir)" />
+    <Exec Command="dotnet publish &quot;$(MSBuildThisFileDirectory)NowPlayingHelper\NowPlayingHelper.csproj&quot; -c Release -o &quot;$(_NpPublishDir.TrimEnd('\'))&quot; -p:DebugType=none --nologo -v q" />
+    <ZipDirectory SourceDirectory="$(_NpPublishDir)" DestinationFile="$(_NpZip)" Overwrite="true" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(_NpZip)" LogicalName="YizziCamModV2.NowPlaying.zip" />
+    </ItemGroup>
+  </Target>
+  <Target Name="_CollectNowPlayingSources">
+    <ItemGroup>
+      <_NpSources Include="$(MSBuildThisFileDirectory)NowPlayingHelper\**\*.cs"
+                  Exclude="$(MSBuildThisFileDirectory)NowPlayingHelper\obj\**;$(MSBuildThisFileDirectory)NowPlayingHelper\bin\**" />
+    </ItemGroup>
+  </Target>
+
   <PropertyGroup>
     <DeployToBepInExPlugins Condition="'$(DeployToBepInExPlugins)' == ''">true</DeployToBepInExPlugins>
   </PropertyGroup>
@@ -186,9 +211,7 @@
       Condition="!Exists('$(GameDir)')" />
     <PropertyGroup Condition="Exists('$(GameDir)')">
       <_YizziPdb>$(TargetDir)$(TargetName).pdb</_YizziPdb>
-      <_ModDir>$(BepInExPluginsDir)\YizziCamModReimagend</_ModDir>
-      <_NowPlayingOut>$(_ModDir)\YizziNowPlaying</_NowPlayingOut>
-    </PropertyGroup>
+      <_ModDir>$(BepInExPluginsDir)\YizziCamModReimagend</_ModDir>    </PropertyGroup>
 
     <!-- Ensure the mod subfolder exists -->
     <MakeDir Directories="$(_ModDir)" Condition="Exists('$(GameDir)')" />
@@ -209,13 +232,6 @@
     <Delete Files="$(BepInExPluginsDir)\$(TargetFileName)"                     Condition="Exists('$(BepInExPluginsDir)\$(TargetFileName)')" />
     <Delete Files="$(BepInExPluginsDir)\$(TargetName).pdb"                     Condition="Exists('$(BepInExPluginsDir)\$(TargetName).pdb')" />
     <RemoveDir Directories="$(BepInExPluginsDir)\YizziNowPlaying"              Condition="Exists('$(BepInExPluginsDir)\YizziNowPlaying')" />
-    <RemoveDir Directories="$(BepInExPluginsDir)\YizziCameraModReimagend"      Condition="Exists('$(BepInExPluginsDir)\YizziCameraModReimagend')" />
-
-    <!-- Build and deploy the NowPlayingHelper nested inside the mod folder -->
-    <Exec Command="dotnet publish &quot;$(MSBuildThisFileDirectory)NowPlayingHelper\NowPlayingHelper.csproj&quot; -c Release -o &quot;$(_NowPlayingOut)&quot; --nologo -v q"
-          Condition="Exists('$(GameDir)')"
-          IgnoreExitCode="true" />
-    <Message Importance="high" Text="YizziNowPlaying → $(_NowPlayingOut)" Condition="Exists('$(GameDir)')" />
-  </Target>
+    <RemoveDir Directories="$(BepInExPluginsDir)\YizziCameraModReimagend"      Condition="Exists('$(BepInExPluginsDir)\YizziCameraModReimagend')" />  </Target>
 
 </Project>

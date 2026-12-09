@@ -6,20 +6,20 @@ Camera Mod with in-game UI!
 
 ### *Download & Install:*
 1. Install [BepInEx](https://github.com/BepInEx/BepInEx) for Gorilla Tag.
-2. Download the latest release from the [Releases page](https://github.com/Monk33VR/YizziCamModReimagined/releases).
-3. Unzip **`YizziCamModReimagend.zip`** and put the **`YizziCamModReimagend`** folder into `Gorilla Tag\BepInEx\plugins`.
+2. Download **`YizziCamModReimagend.dll`** from the [Releases page](https://github.com/Monk33VR/YizziCamModReimagined/releases).
+3. Drop it into `Gorilla Tag\BepInEx\plugins` (or into a `plugins\YizziCamModReimagend` folder — either works).
 
-> **Just want the DLL?** `YizziCamModReimagend.dll` is attached to each release too — drop it into `plugins` and it works, except the Music / Now Playing page (that needs the `YizziNowPlaying` helper from the zip). The mod still creates its `YizziCamModReimagend` folder for profiles and settings.
-
-Everything the mod uses lives in that one folder:
+That's it — the first time the game starts, the mod creates its `YizziCamModReimagend` folder and installs the Now Playing helper into it by itself. Everything the mod uses lives in that one folder:
 ```
 BepInEx\plugins\YizziCamModReimagend\
-├── YizziCamModReimagend.dll
-├── YizziNowPlaying\        (Now Playing helper)
-├── YizziCamProfiles\       (saved camera profiles, created automatically)
-└── YizziCamMod.cfg         (settings, created automatically)
+├── YizziCamModReimagend.dll  (if you put it here)
+├── YizziNowPlaying\          (Now Playing helper, installed automatically)
+├── YizziCamProfiles\         (saved camera profiles, created automatically)
+└── YizziCamMod.cfg           (settings, created automatically)
 ```
-> Updating from an older version? Delete the old `YizziCamModReimagend.dll` / `YizziNowPlaying` from the plugins folder — your old profiles and settings are moved into the new folder automatically the first time you start the game.
+> Updating from an older version? Replace your old `YizziCamModReimagend.dll` with the new one — keep only one copy in `plugins`. Your old profiles and settings are moved into the new folder automatically, and the helper is updated by itself.
+>
+> The Music / Now Playing page needs the [.NET 8 (or newer) runtime](https://dotnet.microsoft.com/download/dotnet/8.0) installed on your PC.
 
 ### *Features:*
 * **One-folder install** — the DLL, Now Playing helper, profiles, settings and logs all live in `plugins\YizziCamModReimagend` (old files are migrated automatically)
