@@ -14,6 +14,15 @@ string? command = args.FirstOrDefault(a => a is "play-pause" or "next" or "prev"
 if (command != null)
     return await MediaControl.Run(command, Log);
 
+int volArg = Array.IndexOf(args, "volume");
+if (volArg >= 0)
+{
+    int.TryParse(volArg + 1 < args.Length ? args[volArg + 1] : "1", out int steps);
+    return await AppVolume.Run(steps, mute: false, Log);
+}
+if (args.Contains("mute"))
+    return await AppVolume.Run(0, mute: true, Log);
+
 // Some media apps never answer the Windows media-session calls; the mod waits for this
 // process, so it must always finish quickly with whatever it has.
 var watchdog = new Timer(_ =>

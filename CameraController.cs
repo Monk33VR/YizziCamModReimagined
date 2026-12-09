@@ -1114,6 +1114,7 @@ namespace YizziCamModV2
             EndFeedHide();
             RestoreFeedCanvasLayers();
             ReleaseAllHeadless();
+            RestoreTaggedSkinMeshes();
             if (_ccPreviewCam != null) Destroy(_ccPreviewCam.gameObject);
             if (_ccPreviewRT != null) _ccPreviewRT.Release();
         }
@@ -2079,6 +2080,7 @@ namespace YizziCamModV2
         static FieldInfo _brBodyDefault;
         static FieldInfo _brBodyNoHead;
         static FieldInfo _brFaceRenderer;
+        static FieldInfo _brDefaultBodyMesh;
         static bool      _brReflected;
 
         static void EnsureBodyRendererReflection()
@@ -2091,6 +2093,7 @@ namespace YizziCamModV2
             _brBodyDefault  = t.GetField("bodyDefault",  any);   // private in GorillaBodyRenderer
             _brBodyNoHead   = t.GetField("bodyNoHead",   any);   // private in GorillaBodyRenderer
             _brFaceRenderer = t.GetField("faceRenderer", any);
+            _brDefaultBodyMesh = t.GetField("defaultBodyMesh", any);   // private in GorillaBodyRenderer
         }
 
         // Find the head bone in a rig's main skinned mesh (for bone-scale head hiding)
@@ -3493,11 +3496,17 @@ namespace YizziCamModV2
                            : vk == MK_NEXT       ? "next"
                            : vk == MK_PREV       ? "prev"
                            : null;
+            if (vk == MK_VOL_UP || vk == MK_VOL_DOWN) { QueueMusicVolume(vk == MK_VOL_UP ? 1 : -1); return; }
+            if (vk == MK_MUTE)
+            {
+                Task.Run(() => RunMediaHelper("mute"));
+                return;
+            }
             if (command == null) { SendRawMediaKey(vk); return; }
 
             Task.Run(() =>
             {
-                if (!RunMediaHelperCommand(command)) SendRawMediaKey(vk);
+                if (!RunMediaHelper(command)) SendRawMediaKey(vk);
                 System.Threading.Thread.Sleep(400);
                 RefreshMediaInfo();
             });
@@ -3511,9 +3520,34 @@ namespace YizziCamModV2
             keybd_event(vk, scan, ext | 2u, 0u);   // KEYEVENTF_KEYUP
         }
 
+        // Volume changes only the music app's own mixer volume, so presses are batched and
+        // sent by one worker; holding the button would otherwise start a process per repeat.
+        static int _pendingVolumeSteps;
+        static int _volumeWorkerRunning;
+
+        static void QueueMusicVolume(int step)
+        {
+            System.Threading.Interlocked.Add(ref _pendingVolumeSteps, step);
+            if (System.Threading.Interlocked.Exchange(ref _volumeWorkerRunning, 1) == 1) return;
+            Task.Run(() =>
+            {
+                try
+                {
+                    int steps;
+                    while ((steps = System.Threading.Interlocked.Exchange(ref _pendingVolumeSteps, 0)) != 0)
+                        RunMediaHelper("volume " + steps.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref _volumeWorkerRunning, 0);
+                    if (System.Threading.Volatile.Read(ref _pendingVolumeSteps) != 0) QueueMusicVolume(0);
+                }
+            });
+        }
+
         // Play/pause, next and previous depend on the Windows media session, which some apps
         // leave hung; the helper also knows how to reach the music app directly.
-        static bool RunMediaHelperCommand(string command)
+        static bool RunMediaHelper(string command)
         {
             try
             {

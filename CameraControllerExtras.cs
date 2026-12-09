@@ -893,8 +893,142 @@ namespace YizziCamModV2
             UpdateControlsConfirmTimeout();
             UpdateClipSpeedTracking();
             UpdateFeedHiddenCanvases();
+            UpdateTaggedSkinMeshes();
             UpdateFeedHeadlessBodies();
             UpdateLockSummonAnchor();
+        }
+
+        // Costumes with their own body mesh (fur etc.) are built for their own materials; when
+        // tagged the game puts the tagged material straight onto that mesh and its layered
+        // geometry z-fights. Show the plain body while tagged, then give the costume back.
+        readonly Dictionary<GorillaBodyRenderer, KeyValuePair<VRRig, Mesh>> _taggedSkinSwapped =
+            new Dictionary<GorillaBodyRenderer, KeyValuePair<VRRig, Mesh>>();
+        readonly List<GorillaBodyRenderer> _taggedSkinBuf = new List<GorillaBodyRenderer>();
+
+        void UpdateTaggedSkinMeshes()
+        {
+            var offline = GorillaTagger.Instance != null ? GorillaTagger.Instance.offlineVRRig : null;
+            FixTaggedSkinMesh(offline);
+            _furWanted.Clear();
+            HideCostumeFurWhileTagged(offline);
+            var rigs = VRRigCache.ActiveRigs;
+            if (rigs != null)
+                for (int i = 0; i < rigs.Count; i++)
+                    if (rigs[i] != null && !ReferenceEquals(rigs[i], offline))
+                    {
+                        FixTaggedSkinMesh(rigs[i]);
+                        HideCostumeFurWhileTagged(rigs[i]);
+                    }
+
+            _furRestoreBuf.Clear();
+            foreach (var r in _furHidden) if (!_furWanted.Contains(r)) _furRestoreBuf.Add(r);
+            foreach (var r in _furRestoreBuf)
+            {
+                _furHidden.Remove(r);
+                if (r != null) r.enabled = true;
+            }
+
+            _taggedSkinBuf.Clear();
+            foreach (var kv in _taggedSkinSwapped)
+                if (kv.Key == null || kv.Value.Key == null || !kv.Value.Key.isActiveAndEnabled) _taggedSkinBuf.Add(kv.Key);
+            foreach (var br in _taggedSkinBuf) RestoreTaggedSkinMesh(br);
+        }
+
+        void FixTaggedSkinMesh(VRRig rig)
+        {
+            if (rig == null || rig.bodyRenderer == null) return;
+            EnsureBodyRendererReflection();
+            var br    = rig.bodyRenderer;
+            var body  = _brBodyDefault?.GetValue(br) as SkinnedMeshRenderer;
+            var plain = _brDefaultBodyMesh?.GetValue(br) as Mesh;
+            if (body == null || plain == null) return;
+
+            if (rig.setMatIndex > 0)
+            {
+                var costume = rig.CurrentCosmeticSkin;
+                if (body.sharedMesh != null && body.sharedMesh != plain
+                    && costume != null && costume.bodyMesh == body.sharedMesh
+                    && GorillaSkin.GetActiveSkin(rig, out _) == costume)
+                {
+                    _taggedSkinSwapped[br] = new KeyValuePair<VRRig, Mesh>(rig, body.sharedMesh);
+                    body.sharedMesh = plain;
+                }
+            }
+            else if (_taggedSkinSwapped.ContainsKey(br))
+                RestoreTaggedSkinMesh(br);
+        }
+
+        void RestoreTaggedSkinMesh(GorillaBodyRenderer br)
+        {
+            if (!_taggedSkinSwapped.TryGetValue(br, out var entry)) return;
+            _taggedSkinSwapped.Remove(br);
+            if (br == null || entry.Key == null) return;
+            var body  = _brBodyDefault?.GetValue(br) as SkinnedMeshRenderer;
+            var plain = _brDefaultBodyMesh?.GetValue(br) as Mesh;
+            // Only if the costume is still worn and nothing else changed the mesh meanwhile.
+            var costume = entry.Key.CurrentCosmeticSkin;
+            if (body != null && body.sharedMesh == plain && costume != null && costume.bodyMesh == entry.Value)
+                body.sharedMesh = entry.Value;
+        }
+
+        void RestoreTaggedSkinMeshes()
+        {
+            _taggedSkinBuf.Clear();
+            _taggedSkinBuf.AddRange(_taggedSkinSwapped.Keys);
+            foreach (var br in _taggedSkinBuf) RestoreTaggedSkinMesh(br);
+            foreach (var r in _furHidden) if (r != null) r.enabled = true;
+            _furHidden.Clear();
+        }
+
+        // A fur costume's own fur pieces hug the body; once the body turns to the tagged
+        // material the two surfaces z-fight, so the pieces are hidden while tagged.
+        readonly HashSet<Renderer> _furHidden = new HashSet<Renderer>();
+        readonly HashSet<Renderer> _furWanted = new HashSet<Renderer>();
+        readonly List<Renderer> _furRestoreBuf = new List<Renderer>();
+        readonly Dictionary<CosmeticItemInstance, bool> _isCostumeCache = new Dictionary<CosmeticItemInstance, bool>();
+
+        void HideCostumeFurWhileTagged(VRRig rig)
+        {
+            if (rig == null || rig.setMatIndex <= 0 || rig.CurrentCosmeticSkin == null) return;
+            var items = rig.cosmeticSet?.items;
+            if (items == null || rig.cosmeticsObjectRegistry == null) return;
+            for (int i = 0; i < items.Length; i++)
+            {
+                string name = items[i].itemName;
+                if (string.IsNullOrEmpty(name) || name == "null") continue;
+                CosmeticItemInstance inst;
+                try { inst = rig.cosmeticsObjectRegistry.Cosmetic(name); }
+                catch { continue; }
+                if (inst?.allRenderers == null) continue;
+                if (i != (int)CosmeticsController.CosmeticSlots.Fur && !IsCostume(inst)) continue;
+                foreach (var r in inst.allRenderers)
+                {
+                    if (r == null) continue;
+                    if (r.enabled)
+                    {
+                        r.enabled = false;
+                        _furHidden.Add(r);
+                    }
+                    if (_furHidden.Contains(r)) _furWanted.Add(r);
+                }
+            }
+        }
+
+        bool IsCostume(CosmeticItemInstance inst)
+        {
+            if (_isCostumeCache.TryGetValue(inst, out bool costume)) return costume;
+            costume = HasSkinToggle(inst.objects) || HasSkinToggle(inst.leftObjects) || HasSkinToggle(inst.rightObjects);
+            if (inst.objects.Count + inst.leftObjects.Count + inst.rightObjects.Count > 0)   // not loaded yet otherwise
+                _isCostumeCache[inst] = costume;
+            return costume;
+        }
+
+        static bool HasSkinToggle(List<GameObject> objs)
+        {
+            if (objs == null) return false;
+            foreach (var o in objs)
+                if (o != null && o.GetComponentInChildren<GorillaSkinToggle>(true) != null) return true;
+            return false;
         }
 
         void LoadExtraPrefs()
