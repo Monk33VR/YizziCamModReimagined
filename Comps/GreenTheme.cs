@@ -1150,12 +1150,6 @@ namespace YizziCamModV2.Comps
             ButtonDiag.Note("GreenTheme: shader = " + (sh == null ? "NONE FOUND (!!)" : sh.name)
                             + ", buttons in list = " + (buttons == null ? 0 : buttons.Count));
 
-            // Log what hamburbur's bundle contains so the right mesh can be chosen later.
-#if YIZZI_CASTING
-            CastingModel.DumpContents();
-            CastingModel.DumpPrefabs();
-#endif
-
             var spr = BackgroundSprite();
             var tex = spr != null ? spr.texture : null;
 

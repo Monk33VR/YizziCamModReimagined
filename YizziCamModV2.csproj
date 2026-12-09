@@ -8,12 +8,6 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>CS0618;CS0649</NoWarn>
   </PropertyGroup>
-
-  <!-- Comps\CastingModel.cs is local-only (gitignored); code using it compiles only when present. -->
-  <PropertyGroup Condition="Exists('$(MSBuildThisFileDirectory)Comps\CastingModel.cs')">
-    <DefineConstants>$(DefineConstants);YIZZI_CASTING</DefineConstants>
-  </PropertyGroup>
-
   <PropertyGroup>
     <GameDir>C:\Program Files (x86)\Steam\steamapps\common\Gorilla Tag</GameDir>
     <ManagedDir>$(GameDir)\Gorilla Tag_Data\Managed</ManagedDir>
