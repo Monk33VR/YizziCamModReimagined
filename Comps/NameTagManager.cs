@@ -1,11 +1,14 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
 using ExitGames.Client.Photon;
 using HarmonyLib;
 using Photon.Pun;
 using Photon.Realtime;
+using PlayFab;
+using PlayFab.ClientModels;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -55,11 +58,6 @@ namespace YizziCamModV2.Comps
         static readonly FieldInfo _headMeshField =
             typeof(VRRig).GetField("headMesh", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
 
-        // Cosmetics field for platform detection (same approach as TooMuchInfo)
-        static readonly FieldInfo _ownedCosmeticsField =
-            typeof(VRRig).GetField("_playerOwnedCosmetics",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-
         // ── per-player ping — exact TooMuchInfo method ───────────────────────────
         // Patches VRRig.SerializeReadShared (Photon deserialization callback).
         // Each time a remote player's state arrives, we compare the embedded
@@ -72,6 +70,13 @@ namespace YizziCamModV2.Comps
         static FieldInfo  _velocityHistoryField;
         static MethodInfo _circularBufferGetItem;
         static FieldInfo  _velocityTimeField;
+
+        /// <summary>
+        /// Ensures the cosmetics/ping Harmony hooks are installed. Cheap to call
+        /// repeatedly. Used by the report page, which needs platform detection even
+        /// when name tags have never been enabled.
+        /// </summary>
+        internal static void EnsurePlatformPatches() => ApplyPingPatch();
 
         static void ApplyPingPatch()
         {
@@ -90,26 +95,49 @@ namespace YizziCamModV2.Comps
                             BindingFlags.Static | BindingFlags.NonPublic)));
                 }
 
-                // Patch 2: IUserCosmeticsCallback.OnGetUserCosmetics → detect platform from cosmetics
-                // This is an explicit interface implementation on VRRig
-                var cosmeticsTarget = typeof(VRRig).GetMethod(
-                    "IUserCosmeticsCallback.OnGetUserCosmetics",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                    ?? typeof(VRRig).GetMethod("OnGetUserCosmetics",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (cosmeticsTarget != null)
-                {
-                    _pingHarmony.Patch(cosmeticsTarget, postfix: new HarmonyMethod(
-                        typeof(NameTagManager).GetMethod(nameof(OnGetUserCosmeticsPostfix),
-                            BindingFlags.Static | BindingFlags.NonPublic)));
-                }
+                // NOTE: platform is no longer detected from the cosmetics callback.
+                // VRRig._playerOwnedCosmetics holds PlayFab item *IDs* (e.g. "LBAAA."),
+                // not display names, so the old "first login" string checks never matched,
+                // and the "many custom properties = Steam" fallback wrongly flagged Quest
+                // players as Steam. Platform now comes from the player's PlayFab account
+                // origination (see TabletReport.PlatformFromAccountInfo), which is the
+                // authoritative source.
             }
             catch { }
         }
 
+        // True only while a ping value is actually being displayed. The postfix below
+        // is attached to VRRig.SerializeReadShared, which runs for every remote rig on
+        // every state packet (~20 Hz x N players); the reflection chain it performs was
+        // running even with name tags switched off.
+        static bool _pingWanted;
+
+        // Ping is rendered at 2 Hz, so sampling it on every single packet was wasted
+        // work. One sample per rig per interval is plenty.
+        static readonly Dictionary<VRRig, float> _pingNextSample = new Dictionary<VRRig, float>();
+        const float PingSampleInterval = 0.25f;
+
+        /// <summary>
+        /// Drops the rig-keyed caches. VRRigs are pooled and reused between rooms, so a
+        /// stale entry would otherwise be attributed to whoever inherits the rig next.
+        /// </summary>
+        internal static void ClearRigCaches()
+        {
+            _pingCache.Clear();
+            _rigPlatformCache.Clear();
+            _pingNextSample.Clear();
+        }
+
         static void SerializeReadSharedPostfix(VRRig __instance)
         {
+            if (!_pingWanted) return;
             if (__instance == null || __instance.isOfflineVRRig) return;
+
+            float sampleNow = Time.unscaledTime;
+            if (_pingNextSample.TryGetValue(__instance, out float sampleDue) && sampleNow < sampleDue)
+                return;
+            _pingNextSample[__instance] = sampleNow + PingSampleInterval;
+
             try
             {
                 // Lazy-resolve velocity history reflection
@@ -146,16 +174,6 @@ namespace YizziCamModV2.Comps
             return -1;
         }
 
-        // ── platform detection from cosmetics (same approach as TooMuchInfo) ─────
-        static readonly FieldInfo _creatorField =
-            typeof(VRRig).GetField("creator",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-
-        // VRRig.inTryOnRoom is only set on PCVR (wardrobe try-on is a PC-only feature)
-        static readonly FieldInfo _inTryOnRoomField =
-            typeof(VRRig).GetField("inTryOnRoom",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-
         // ── join-time tracking ────────────────────────────────────────────────
         // Populated on OnPlayerEnteredRoom; for players already present when we
         // join, BuildTag records the moment their tag is first constructed.
@@ -178,55 +196,6 @@ namespace YizziCamModV2.Comps
                 _hiddenTagActors.Remove(actorNumber);
         }
 
-        static void OnGetUserCosmeticsPostfix(VRRig __instance)
-        {
-            if (__instance == null || __instance.isOfflineVRRig) return;
-            try
-            {
-                var owned = _ownedCosmeticsField?.GetValue(__instance) as IEnumerable<string>;
-                if (owned == null) return;
-                string cosStr = string.Concat(owned).ToLowerInvariant();
-
-                // Steam-exclusive "Steam. First Login" cosmetic — every Steam player owns it
-                if (cosStr.Contains("s. first login"))
-                {
-                    _rigPlatformCache[__instance] = "STEAM";
-                    return;
-                }
-
-                // Oculus-platform login + purchase reward cosmetics (Meta/Oculus PC VR users)
-                if (cosStr.Contains("first login") && cosStr.Contains("game-purchase"))
-                {
-                    _rigPlatformCache[__instance] = "OCULUS PC";
-                    return;
-                }
-
-                // inTryOnRoom is exclusively set on PCVR hardware (wardrobe try-on feature)
-                bool inTryOnRoom = false;
-                try { inTryOnRoom = _inTryOnRoomField != null && (bool)_inTryOnRoomField.GetValue(__instance); }
-                catch { }
-                if (inTryOnRoom)
-                {
-                    _rigPlatformCache[__instance] = "OCULUS PC";
-                    return;
-                }
-
-                // Multiple Photon custom properties = PC client (Steam or generic PC)
-                var netPlayer = _creatorField?.GetValue(__instance) as NetPlayer;
-                var photonPlayer = netPlayer?.GetPlayerRef();
-                int propCount = photonPlayer?.CustomProperties?.Count ?? 0;
-                if (propCount > 1)
-                {
-                    _rigPlatformCache[__instance] = "STEAM";
-                    return;
-                }
-
-                // No strong cosmetic signal — leave unset so the account-creation-date
-                // fallback in TabletReport can resolve it via PlayFab (QUEST if post-2023-02-06)
-            }
-            catch { }
-        }
-
         // Cached platform string for a VRRig (returns null if not yet detected)
         internal static string GetCachedPlatform(VRRig rig)
         {
@@ -241,15 +210,151 @@ namespace YizziCamModV2.Comps
             if (rig != null) _rigPlatformCache[rig] = platform;
         }
 
+        // ── account creation ("join") date via PlayFab ───────────────────────
+        // Gorilla Tag's title rejects Client/GetAccountInfo for other players
+        // ("Action not authorized by title"), and GetPlayerProfile fails outright if
+        // any constraint the title has not whitelisted is requested. Only
+        // ShowDisplayName and ShowCreated are allowed, so the date comes from
+        // GetPlayerProfile with ShowCreated alone.
+        // Keyed by PlayFab id (stable across rooms, unlike actor numbers);
+        // a null value means every attempt failed and we gave up.
+        static readonly Dictionary<string, DateTime?> _createdCache    = new Dictionary<string, DateTime?>();
+        static readonly HashSet<string>               _createdPending  = new HashSet<string>();
+        static readonly Dictionary<string, int>       _createdAttempts = new Dictionary<string, int>();
+        static readonly Dictionary<string, float>     _createdRetryAt  = new Dictionary<string, float>();
+        static readonly Queue<string>                 _createdQueue    = new Queue<string>();
+        static readonly HashSet<string>               _createdQueued   = new HashSet<string>();
+        static float _nextCreatedRequest;
+        const float CreatedRequestInterval = 0.4f;   // at most one profile request per interval
+        const float CreatedRetrySec        = 20f;    // multiplied by the attempt number
+        const int   MaxCreatedAttempts     = 3;
+
+        /// <summary>
+        /// PlayFab id of a remote player: Photon's UserId (Gorilla Tag publishes it, and
+        /// it is the PlayFab id), falling back to the rig's networked creator.
+        /// </summary>
+        static string ResolvePlayFabId(int actorNumber, VRRig rig)
+        {
+            var player = FindPhotonPlayer(actorNumber);
+            if (player != null && !string.IsNullOrWhiteSpace(player.UserId))
+                return player.UserId.Trim();
+            try
+            {
+                string uid = rig?.Creator?.UserId;
+                if (!string.IsNullOrWhiteSpace(uid)) return uid.Trim();
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>
+        /// Account creation date for a player, or null while unknown. Queues a
+        /// throttled lookup on first use.
+        /// </summary>
+        internal static DateTime? GetAccountCreated(int actorNumber, VRRig rig, out bool gaveUp)
+        {
+            gaveUp = false;
+            string id = ResolvePlayFabId(actorNumber, rig);
+            if (string.IsNullOrEmpty(id)) return null;
+            if (_createdCache.TryGetValue(id, out DateTime? dt))
+            {
+                gaveUp = !dt.HasValue;
+                return dt;
+            }
+            RequestAccountCreated(id);
+            return null;
+        }
+
+        static string FormatAccountCreated(int actorNumber, VRRig rig)
+        {
+            DateTime? dt = GetAccountCreated(actorNumber, rig, out bool gaveUp);
+            if (dt.HasValue)
+            {
+                DateTime d = dt.Value.Kind == DateTimeKind.Utc ? dt.Value.ToLocalTime() : dt.Value;
+                return "JOINED: " + d.ToString("dd/MMM/yyyy", CultureInfo.InvariantCulture);
+            }
+            return gaveUp ? "JOINED: N/A" : "JOINED: ...";
+        }
+
+        static void RequestAccountCreated(string playFabId)
+        {
+            if (_createdCache.ContainsKey(playFabId) || _createdPending.Contains(playFabId)
+                || _createdQueued.Contains(playFabId))
+                return;
+            if (_createdRetryAt.TryGetValue(playFabId, out float due) && Time.unscaledTime < due)
+                return;
+            _createdQueued.Add(playFabId);
+            _createdQueue.Enqueue(playFabId);
+        }
+
+        /// <summary>Sends at most one queued profile request per interval.</summary>
+        static void PumpAccountCreatedQueue()
+        {
+            if (_createdQueue.Count == 0 || Time.unscaledTime < _nextCreatedRequest) return;
+            _nextCreatedRequest = Time.unscaledTime + CreatedRequestInterval;
+
+            string id = _createdQueue.Dequeue();
+            _createdQueued.Remove(id);
+            if (_createdCache.ContainsKey(id) || _createdPending.Contains(id)) return;
+
+            _createdPending.Add(id);
+            _createdAttempts[id] = _createdAttempts.TryGetValue(id, out int n) ? n + 1 : 1;
+            try
+            {
+                PlayFabClientAPI.GetPlayerProfile(new GetPlayerProfileRequest
+                {
+                    PlayFabId          = id,
+                    ProfileConstraints = new PlayerProfileViewConstraints { ShowCreated = true }
+                },
+                res =>
+                {
+                    _createdPending.Remove(id);
+                    DateTime? created = res?.PlayerProfile?.Created;
+                    if (created.HasValue)
+                    {
+                        _createdCache[id] = created;
+                        _createdAttempts.Remove(id);
+                        _createdRetryAt.Remove(id);
+                    }
+                    else OnAccountCreatedFailed(id, "profile had no Created field");
+                },
+                err =>
+                {
+                    _createdPending.Remove(id);
+                    OnAccountCreatedFailed(id, err?.ErrorMessage);
+                });
+            }
+            catch (Exception e)
+            {
+                // GetPlayerProfile throws synchronously when the client is not logged in.
+                _createdPending.Remove(id);
+                OnAccountCreatedFailed(id, e.Message);
+            }
+        }
+
+        static void OnAccountCreatedFailed(string playFabId, string reason)
+        {
+            int attempts = _createdAttempts.TryGetValue(playFabId, out int n) ? n : 1;
+            bool giveUp  = attempts >= MaxCreatedAttempts;
+            try
+            {
+                Debug.LogWarning($"[YizziJoin] creation date lookup failed pf={playFabId} attempt={attempts}"
+                               + $"{(giveUp ? " (giving up)" : "")}: {reason}");
+            }
+            catch { }
+            if (giveUp)
+            {
+                _createdCache[playFabId] = null;
+                _createdAttempts.Remove(playFabId);
+                _createdRetryAt.Remove(playFabId);
+            }
+            else
+                _createdRetryAt[playFabId] = Time.unscaledTime + CreatedRetrySec * attempts;
+        }
+
         // FPS thresholds differ by platform:
         //   Steam  — green 69+, orange 57-68, red 0-56
         //   Quest  — green 57+,               red 0-56  (no orange tier)
-        string FormatFirstPlayed(int actorNumber)
-        {
-            TabletReport.RequestAccountCreationDate(actorNumber);
-            return TabletReport.FormatAccountCreation(actorNumber);
-        }
-
         static Color FpsColor(int fps, string platform)
         {
             if (fps < 0) return Color.white;
@@ -306,6 +411,20 @@ namespace YizziCamModV2.Comps
         readonly Dictionary<int, PlayerTag>  _tags          = new Dictionary<int, PlayerTag>();
         readonly Dictionary<int, string>     _platformCache = new Dictionary<int, string>();
 
+        // Platform resolution is deferred and rate-limited to one player per frame.
+        // TabletReport.DetectPlatform walks the scene through ~10 fallback lookups, so
+        // resolving every player inline inside one RefreshData tick (which is what
+        // happened on room join) stalled the frame badly.
+        readonly Queue<int>   _platformQueue   = new Queue<int>();
+        readonly HashSet<int> _platformQueued  = new HashSet<int>();
+
+        // Actors whose platform is only a heuristic guess, and when to retry them.
+        // Retries also go through the 1-per-frame queue, so they can never spike.
+        readonly Dictionary<int, float> _platformGuessRetryAt   = new Dictionary<int, float>();
+        readonly Dictionary<int, int>   _platformGuessAttempts  = new Dictionary<int, int>();
+        const int   MaxPlatformGuessAttempts = 3;
+        const float PlatformGuessRetrySec    = 10f;
+
         // Reused collections in RefreshData — avoid per-call GC allocations
         readonly HashSet<int> _presentActors = new HashSet<int>();
         readonly List<int>    _staleActors   = new List<int>();
@@ -323,7 +442,9 @@ namespace YizziCamModV2.Comps
         {
             Instance = this;
             PhotonNetwork.AddCallbackTarget(this);
-            ApplyPingPatch();
+            // The ping Harmony patch fires for every rig on every network packet, so
+            // it is installed lazily from LateUpdate once ping is actually wanted
+            // (see _pingWanted) rather than unconditionally at startup.
             // Pre-warm the background sprite so the first tag build doesn't spike
             GetBgSprite();
 
@@ -349,6 +470,14 @@ namespace YizziCamModV2.Comps
         // ── update loop ──────────────────────────────────────────────────────────
         void LateUpdate()
         {
+            // Installing the patch set is a one-off and also enables the cosmetics hook
+            // that feeds platform detection, so it follows ntEnabled rather than ping.
+            // Only the per-packet ping work itself is gated, by _pingWanted.
+            _pingWanted = ntEnabled && ntShowPing;
+            if (ntEnabled) ApplyPingPatch();
+
+            PumpAccountCreatedQueue();
+
             if (!ntEnabled) return;
 
             // Build one queued tag per frame to spread the join cost over multiple frames
@@ -361,6 +490,14 @@ namespace YizziCamModV2.Comps
                     _tags[pending.actorNumber] = newTag;
                     // ApplyData will run on the next 1 Hz tick
                 }
+            }
+
+            // Resolve at most one platform per frame, mirroring the tag build queue.
+            if (_platformQueue.Count > 0)
+            {
+                int platformActor = _platformQueue.Dequeue();
+                _platformQueued.Remove(platformActor);
+                ResolvePlatformNow(platformActor);
             }
 
             // Per-frame: reposition and face every tag, apply distance culling
@@ -423,6 +560,9 @@ namespace YizziCamModV2.Comps
             // Record join time regardless of ntEnabled so the report page can show it
             _joinTimes[newPlayer.ActorNumber] = System.DateTime.Now;
 
+            // The roster changed, so the cached scene scans are stale.
+            TabletReport.InvalidateSceneCaches();
+
             if (!ntEnabled) return;
             // Delay slightly so the VRRig has time to spawn, then enqueue the tag build
             StartCoroutine(EnqueueAfterSpawn(newPlayer.ActorNumber));
@@ -433,6 +573,10 @@ namespace YizziCamModV2.Comps
             _joinTimes.Remove(otherPlayer.ActorNumber);
             _hiddenTagActors.Remove(otherPlayer.ActorNumber);
             RemoveTag(otherPlayer.ActorNumber);
+            // Photon reuses actor numbers across rooms, so drop this actor's cached
+            // PlayFab account data (creation date / platform) to avoid mis-attribution.
+            TabletReport.ForgetActor(otherPlayer.ActorNumber);
+            TabletReport.InvalidateSceneCaches();
         }
 
         // Unused IInRoomCallbacks stubs
@@ -478,12 +622,60 @@ namespace YizziCamModV2.Comps
             return false;
         }
 
+        /// <summary>Queues an actor for deferred platform resolution (one per frame).</summary>
+        void EnqueuePlatform(int actorNumber)
+        {
+            if (actorNumber <= 0) return;
+            if (_platformQueued.Add(actorNumber))
+                _platformQueue.Enqueue(actorNumber);
+        }
+
+        /// <summary>
+        /// Runs the expensive platform detection for a single actor. Called at most once
+        /// per frame from LateUpdate so it can never stack up into a frame stall.
+        /// </summary>
+        void ResolvePlatformNow(int actorNumber)
+        {
+            if (!_tags.TryGetValue(actorNumber, out var tag)) return;
+
+            // Cosmetics may have arrived while this was queued, which skips the scan.
+            string authoritative = GetCachedPlatform(tag.rig);
+            if (!string.IsNullOrEmpty(authoritative))
+            {
+                _platformCache[actorNumber] = authoritative;
+                _platformGuessRetryAt.Remove(actorNumber);
+                _platformGuessAttempts.Remove(actorNumber);
+                return;
+            }
+
+            string plat = TabletReport.DetectPlatformPublic(actorNumber, out bool wasGuess);
+            if (string.IsNullOrEmpty(plat)) return;
+            _platformCache[actorNumber] = plat;
+
+            if (!wasGuess)
+            {
+                _platformGuessRetryAt.Remove(actorNumber);
+                _platformGuessAttempts.Remove(actorNumber);
+                return;
+            }
+
+            int attempts = _platformGuessAttempts.TryGetValue(actorNumber, out int a) ? a + 1 : 1;
+            _platformGuessAttempts[actorNumber] = attempts;
+            if (attempts < MaxPlatformGuessAttempts)
+                _platformGuessRetryAt[actorNumber] = Time.time + PlatformGuessRetrySec;
+            else
+                _platformGuessRetryAt.Remove(actorNumber);
+        }
+
         void RemoveTag(int actorNumber)
         {
             if (_tags.TryGetValue(actorNumber, out var tag))
             {
                 if (tag.root != null) Destroy(tag.root);
                 _platformCache.Remove(actorNumber);
+                _platformQueued.Remove(actorNumber);
+                _platformGuessRetryAt.Remove(actorNumber);
+                _platformGuessAttempts.Remove(actorNumber);
                 _tags.Remove(actorNumber);
             }
         }
@@ -562,18 +754,21 @@ namespace YizziCamModV2.Comps
         }
 
         // Canvas dimensions — narrower so icon+name / fps+ping sit close together
-        const float CanvasW   = 260f;
-        const float CanvasH2  =  90f;   // 2-row (image mode)
-        const float CanvasH3  = 108f;   // 3-row (text mode)
-        const float CanvasH1  =  50f;   // 1-row (no bottom row)
-        const float JoinExtra =  22f;   // extra height when join row is visible
+        const float CanvasW    = 260f;
+        const float MinCanvasH =  24f;   // everything switched off
 
-        // Row boundary constants (Y anchors, bottom = 0, top = 1)
-        const float R3Top_2row = 0.40f;   // row-2 / row-3 split (2-row layout)
-        const float R3Top_3row = 0.33f;   // fps/ping top (3-row layout) — equal thirds
-        const float R2Top_3row = 0.63f;   // platform-text top / name bottom (3-row layout)
-        // Join row sits at the very bottom; fps/ping row starts above it
-        const float JoinRowH   = 0.20f;   // fraction of canvas height for the join row
+        // Rows are stacked top-down in pixels; hidden rows take no space, so the
+        // canvas grows/shrinks with the toggles and nothing overlaps.
+        // Safe padding keeps content clear of the 14 px rounded corners.
+        const float PadH       = 12f;
+        const float PadT       = 10f;
+        const float PadB       =  7f;
+        const float TopRowH    = 42f;    // name (+ icon in image mode)
+        const float PlatRowH   = 28f;    // platform text (text mode)
+        const float StatsRowH  = 30f;    // fps | ping
+        const float JoinRowH   = 24f;    // account creation date
+        const float IconW      = 0.27f;  // icon column width (fraction) in image mode
+        const float IconInset  =  2f;    // icon vertical inset inside the top row
 
         // ── tag construction ─────────────────────────────────────────────────────
         PlayerTag BuildTag(int actorNumber, VRRig rig)
@@ -591,7 +786,7 @@ namespace YizziCamModV2.Comps
             var canvas        = root.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.WorldSpace;
             var rootRT        = root.GetComponent<RectTransform>();
-            rootRT.sizeDelta  = new Vector2(CanvasW, CanvasH2);
+            rootRT.sizeDelta  = new Vector2(CanvasW, MinCanvasH);
 
             // 9-sliced rounded background — corners stay correct at any canvas size
             var bgImg = MakeImage(root, "BG", rt =>
@@ -604,74 +799,37 @@ namespace YizziCamModV2.Comps
             bgImg.type   = Image.Type.Sliced;
             bgImg.color  = Color.white;
 
-            // Safe padding keeps content clear of the 14 px rounded corners
-            const float padH = 12f;
-            const float padT = 10f;
-            const float padB =  7f;
+            // Every row below is positioned by ApplyLayout, which runs before the
+            // tag is first shown, so the factories only set up styling here.
 
             // ── Platform icon (image mode) ────────────────────────────────────────
             var iconGO  = new GameObject("PlatIconGO");
             iconGO.transform.SetParent(root.transform, false);
-            var iconRT       = iconGO.AddComponent<RectTransform>();
-            iconRT.anchorMin = new Vector2(0f, R3Top_2row);
-            iconRT.anchorMax = new Vector2(0.27f, 1.00f);
-            iconRT.offsetMin = new Vector2(padH,  padB);
-            iconRT.offsetMax = new Vector2(-4f,  -padT);
+            iconGO.AddComponent<RectTransform>();
             var platformIcon = iconGO.AddComponent<Image>();
             platformIcon.preserveAspect = true;
 
-            // ── Platform text (text mode — centred middle row) ────────────────────
-            var platTxtGO = new GameObject("PlatText");
-            platTxtGO.transform.SetParent(root.transform, false);
-            var platTxtRT  = platTxtGO.AddComponent<RectTransform>();
-            platTxtRT.anchorMin = new Vector2(0f, R3Top_3row);
-            platTxtRT.anchorMax = new Vector2(1f, R2Top_3row);
-            platTxtRT.offsetMin = new Vector2(padH,  2f);
-            platTxtRT.offsetMax = new Vector2(-padH, -2f);
-            var platText = platTxtGO.AddComponent<Text>();
-            platText.font       = font;
-            platText.fontSize   = 19;
-            platText.fontStyle  = FontStyle.Bold;
-            platText.color      = new Color(0.9f, 0.9f, 0.5f);
-            platText.alignment  = TextAnchor.MiddleCenter;
-            platText.horizontalOverflow = HorizontalWrapMode.Overflow;
-            platText.verticalOverflow   = VerticalWrapMode.Overflow;
+            // ── Platform text (text mode — own full-width centred row) ────────────
+            var platText = MakeText(root, "PlatText", _ => { },
+                font, 19, FontStyle.Bold, new Color(0.9f, 0.9f, 0.5f), TextAnchor.MiddleCenter);
+            // Centre on the glyphs themselves rather than their advance widths, so a
+            // short all-caps label sits exactly in the middle of the tag.
+            platText.alignByGeometry = true;
 
             // ── Name (right of icon in image mode; full width in text/no-plat mode)
-            var nameText = MakeText(root, "NameText", rt =>
-            {
-                rt.anchorMin = new Vector2(0.27f, R3Top_2row);
-                rt.anchorMax = new Vector2(1f,    1.00f);
-                rt.offsetMin = new Vector2( 4f,   padB);
-                rt.offsetMax = new Vector2(-padH, -padT);
-            }, font, 26, FontStyle.Bold, Color.white, TextAnchor.MiddleCenter);
+            var nameText = MakeText(root, "NameText", _ => { },
+                font, 26, FontStyle.Bold, Color.white, TextAnchor.MiddleCenter);
 
             // ── FPS | PING ────────────────────────────────────────────────────────
-            var fpsText = MakeText(root, "FpsText", rt =>
-            {
-                rt.anchorMin = new Vector2(0.05f, 0f);
-                rt.anchorMax = new Vector2(0.50f, R3Top_2row);
-                rt.offsetMin = new Vector2( 2f,  padB);
-                rt.offsetMax = new Vector2(-2f, -2f);
-            }, font, 22, FontStyle.Normal, new Color(0.55f, 1f, 0.55f), TextAnchor.MiddleCenter);
+            var fpsText = MakeText(root, "FpsText", _ => { },
+                font, 22, FontStyle.Normal, new Color(0.55f, 1f, 0.55f), TextAnchor.MiddleCenter);
 
-            var pingText = MakeText(root, "PingText", rt =>
-            {
-                rt.anchorMin = new Vector2(0.50f, 0f);
-                rt.anchorMax = new Vector2(0.95f, R3Top_2row);
-                rt.offsetMin = new Vector2( 2f,  padB);
-                rt.offsetMax = new Vector2(-2f, -2f);
-            }, font, 22, FontStyle.Normal, new Color(0.55f, 0.8f, 1f), TextAnchor.MiddleCenter);
+            var pingText = MakeText(root, "PingText", _ => { },
+                font, 22, FontStyle.Normal, new Color(0.55f, 0.8f, 1f), TextAnchor.MiddleCenter);
 
-            // ── JOIN TIME ─────────────────────────────────────────────────────────
-            var joinText = MakeText(root, "JoinText", rt =>
-            {
-                rt.anchorMin = new Vector2(0.03f, 0f);
-                rt.anchorMax = new Vector2(0.97f, JoinRowH);
-                rt.offsetMin = new Vector2( 2f,  padB);
-                rt.offsetMax = new Vector2(-2f, -2f);
-            }, font, 19, FontStyle.Normal, new Color(0.85f, 0.85f, 0.85f), TextAnchor.MiddleCenter);
-            joinText.enabled = false; // hidden until toggle turns it on
+            // ── JOIN DATE ─────────────────────────────────────────────────────────
+            var joinText = MakeText(root, "JoinText", _ => { },
+                font, 19, FontStyle.Normal, new Color(0.85f, 0.85f, 0.85f), TextAnchor.MiddleCenter);
 
             var tag = new PlayerTag
             {
@@ -688,6 +846,9 @@ namespace YizziCamModV2.Comps
                 cachedHeadTf   = GetHeadTransform(rig)
             };
 
+            ApplyLayout(tag, ntShowPlatform);
+            tag.layoutDirty = false;
+
             root.SetActive(ntEnabled);
             return tag;
         }
@@ -696,10 +857,31 @@ namespace YizziCamModV2.Comps
         void ApplyData(PlayerTag tag, GorillaPlayerScoreboardLine line)
         {
             // ── Platform (resolve once, cache forever per actor) ──────────────────
-            if (!_platformCache.TryGetValue(tag.actorNumber, out string plat))
+            // The cosmetics-derived platform is authoritative and is just a dictionary
+            // hit, so it is checked every tick: that upgrades an earlier heuristic guess
+            // for free as soon as the cosmetics callback lands, at no extra cost.
+            string plat = GetCachedPlatform(tag.rig);
+            if (!string.IsNullOrEmpty(plat))
             {
-                plat = GetCachedPlatform(tag.rig) ?? TabletReport.DetectPlatformPublic(tag.actorNumber);
                 _platformCache[tag.actorNumber] = plat;
+                _platformGuessRetryAt.Remove(tag.actorNumber);
+                _platformGuessAttempts.Remove(tag.actorNumber);
+            }
+            else if (_platformCache.TryGetValue(tag.actorNumber, out plat))
+            {
+                // Guessed value: re-resolve on a slow timer, never in bulk.
+                if (_platformGuessRetryAt.TryGetValue(tag.actorNumber, out float retryDue)
+                    && Time.time >= retryDue)
+                {
+                    _platformGuessRetryAt.Remove(tag.actorNumber);
+                    EnqueuePlatform(tag.actorNumber);
+                }
+            }
+            else
+            {
+                // Unknown so far: hand it to the 1-per-frame queue instead of
+                // resolving inline, and leave the icon/text alone until it lands.
+                EnqueuePlatform(tag.actorNumber);
             }
 
             // ── Layout reflow — only when dirty (settings changed or first build) ─
@@ -708,23 +890,12 @@ namespace YizziCamModV2.Comps
             {
                 tag.layoutDirty = false;
                 ApplyLayout(tag, showPlat);
-
-                if (tag.platformIconGO != null)
-                    tag.platformIconGO.SetActive(showPlat && ntPlatformAsImg);
-                if (tag.platformText != null)
-                    tag.platformText.enabled = showPlat && !ntPlatformAsImg;
-                if (tag.fpsText  != null) tag.fpsText.enabled  = ntShowFps;
-                if (tag.pingText != null) tag.pingText.enabled = ntShowPing;
-                if (tag.nameText != null) tag.nameText.enabled = ntShowName;
-                if (tag.joinText != null) tag.joinText.enabled = ntShowJoin;
             }
 
             // ── Name — only write when value changes ──────────────────────────────
             if (tag.nameText != null && ntShowName)
             {
-                var player = FindPhotonPlayer(tag.actorNumber);
-                string name = (player != null && !string.IsNullOrEmpty(player.NickName))
-                    ? player.NickName : "P" + tag.actorNumber;
+                string name = ResolveDisplayName(tag.actorNumber, tag.rig);
                 if (name != tag.cachedName)
                 {
                     tag.nameText.text = name;
@@ -733,7 +904,7 @@ namespace YizziCamModV2.Comps
             }
 
             // ── Platform text/icon — only write when platform string changes ──────
-            if (plat != tag.cachedPlatform)
+            if (!string.IsNullOrEmpty(plat) && plat != tag.cachedPlatform)
             {
                 tag.cachedPlatform = plat;
                 if (tag.platformText != null && showPlat && !ntPlatformAsImg)
@@ -764,7 +935,7 @@ namespace YizziCamModV2.Comps
                     tag.cachedFps    = fps;
                 }
                 // Reapply color every tick so it updates as soon as platform is detected
-                tag.fpsText.color = FpsColor(fps, GetCachedPlatform(tag.rig));
+                tag.fpsText.color = FpsColor(fps, plat);
             }
 
             // ── Ping — only write when value changes ──────────────────────────────
@@ -778,10 +949,10 @@ namespace YizziCamModV2.Comps
                 }
             }
 
-            // ── Join time — update when formatted string changes (every ~minute) ──
+            // ── Join date — update when the lookup lands (pending → date / N/A) ──
             if (tag.joinText != null && ntShowJoin)
             {
-                string js = FormatFirstPlayed(tag.actorNumber);
+                string js = FormatAccountCreated(tag.actorNumber, tag.rig);
                 if (js != tag.cachedJoinStr)
                 {
                     tag.joinText.text = js;
@@ -793,7 +964,10 @@ namespace YizziCamModV2.Comps
         // ── public helpers called by buttons ─────────────────────────────────────
         public void RefreshAllTags()
         {
-            _platformCache.Clear();
+            // Deliberately does NOT clear _platformCache. Toggling a name-tag option is
+            // a pure layout/visibility change, but clearing it forced a full platform
+            // re-detection for every player in a single frame, so every button press on
+            // the Name Tags page reproduced the join lag spike.
             foreach (var tag in _tags.Values)
             {
                 bool active = ntEnabled;
@@ -815,75 +989,85 @@ namespace YizziCamModV2.Comps
         // ── layout reflow ─────────────────────────────────────────────────────────
         void ApplyLayout(PlayerTag tag, bool showPlat)
         {
-            bool showBottom = ntShowFps || ntShowPing;
-            bool textMode   = showPlat && !ntPlatformAsImg;
-            bool imgMode    = showPlat &&  ntPlatformAsImg;
+            bool textMode  = showPlat && !ntPlatformAsImg;
+            bool imgMode   = showPlat &&  ntPlatformAsImg;
+            bool showTop   = ntShowName || imgMode;
+            bool showStats = ntShowFps  || ntShowPing;
 
-            float baseH   = textMode   ? CanvasH3 :
-                            showBottom ? CanvasH2 : CanvasH1;
-            float canvasH = ntShowJoin ? baseH + JoinExtra : baseH;
+            // Stack the visible rows top-down (y = distance from the top edge)
+            float y      = PadT;
+            float topY   = y; if (showTop)    y += TopRowH;
+            float platY  = y; if (textMode)   y += PlatRowH;
+            float statsY = y; if (showStats)  y += StatsRowH;
+            float joinY  = y; if (ntShowJoin) y += JoinRowH;
+
             var rootRT = tag.root?.GetComponent<RectTransform>();
-            if (rootRT != null) rootRT.sizeDelta = new Vector2(CanvasW, canvasH);
+            if (rootRT != null) rootRT.sizeDelta = new Vector2(CanvasW, Mathf.Max(MinCanvasH, y + PadB));
 
-            // When join row is shown it sits at the very bottom;
-            // fps/ping row starts above it.
-            float joinTop  = ntShowJoin ? JoinRowH : 0f;
-
-            // Bottom row split boundary — the fps/ping row base is joinTop
-            float botSplit = showBottom
-                ? (textMode ? (joinTop + R3Top_3row * (1f - joinTop))
-                            : (joinTop + R3Top_2row * (1f - joinTop)))
-                : joinTop;
-
-            // ── name rect ────────────────────────────────────────────────────────
+            // ── name: right of the icon in image mode, otherwise full width ─────
             var nrt = tag.nameText?.GetComponent<RectTransform>();
             if (nrt != null)
             {
-                float nameLeft   = imgMode  ? 0.27f : 0f;
-                float nameBottom = textMode ? R2Top_3row : botSplit;
-                nrt.anchorMin = new Vector2(nameLeft, nameBottom);
-                nrt.anchorMax = new Vector2(1f, 1f);
-                nrt.offsetMin = new Vector2(imgMode ? 4f : 14f, nrt.offsetMin.y);
-                nrt.offsetMax = new Vector2(-14f, nrt.offsetMax.y);
+                if (imgMode) PlaceRow(nrt, IconW, 1f, 4f,   -PadH, topY, TopRowH);
+                else         PlaceRow(nrt, 0f,    1f, PadH, -PadH, topY, TopRowH);
             }
 
-            // ── icon rect ────────────────────────────────────────────────────────
+            // ── icon: left column beside the name, centred when the name is off ─
             var irt = tag.platformIconGO?.GetComponent<RectTransform>();
             if (irt != null)
             {
-                irt.anchorMin = new Vector2(0f,    botSplit);
-                irt.anchorMax = new Vector2(0.27f, 1.00f);
+                float iconTop = topY + IconInset, iconH = TopRowH - 2f * IconInset;
+                if (ntShowName)
+                    PlaceRow(irt, 0f, IconW, PadH, -4f, iconTop, iconH);
+                else
+                {
+                    float halfW = (CanvasW * IconW - PadH - 4f) * 0.5f;
+                    PlaceRow(irt, 0.5f, 0.5f, -halfW, halfW, iconTop, iconH);
+                }
             }
 
-            // ── platform text rect ───────────────────────────────────────────────
+            // ── platform text: its own full-width row, symmetric insets ──────────
             var prt = tag.platformText?.GetComponent<RectTransform>();
-            if (prt != null)
-            {
-                prt.anchorMin = new Vector2(0f, R3Top_3row);
-                prt.anchorMax = new Vector2(1f, R2Top_3row);
-            }
+            if (prt != null) PlaceRow(prt, 0f, 1f, PadH, -PadH, platY, PlatRowH);
 
-            // ── fps / ping rects ─────────────────────────────────────────────────
+            // ── fps / ping: split in two, or one centred full-width cell ─────────
             var frt = tag.fpsText?.GetComponent<RectTransform>();
             if (frt != null)
-            {
-                frt.anchorMin = new Vector2(ntShowPing ? 0.05f : 0.03f, joinTop);
-                frt.anchorMax = new Vector2(ntShowPing ? 0.50f : 0.97f, botSplit);
-            }
+                PlaceRow(frt, ntShowPing ? 0.05f : 0.03f, ntShowPing ? 0.50f : 0.97f,
+                         2f, -2f, statsY, StatsRowH);
             var pirt = tag.pingText?.GetComponent<RectTransform>();
             if (pirt != null)
-            {
-                pirt.anchorMin = new Vector2(ntShowFps ? 0.50f : 0.03f, joinTop);
-                pirt.anchorMax = new Vector2(ntShowFps ? 0.95f : 0.97f, botSplit);
-            }
+                PlaceRow(pirt, ntShowFps ? 0.50f : 0.03f, ntShowFps ? 0.95f : 0.97f,
+                         2f, -2f, statsY, StatsRowH);
 
-            // ── join time rect ───────────────────────────────────────────────────
+            // ── join date ────────────────────────────────────────────────────────
             var jrt = tag.joinText?.GetComponent<RectTransform>();
-            if (jrt != null)
-            {
-                jrt.anchorMin = new Vector2(0.03f, 0f);
-                jrt.anchorMax = new Vector2(0.97f, joinTop);
-            }
+            if (jrt != null) PlaceRow(jrt, 0.03f, 0.97f, 2f, -2f, joinY, JoinRowH);
+
+            // ── visibility ───────────────────────────────────────────────────────
+            if (tag.platformIconGO != null) tag.platformIconGO.SetActive(imgMode);
+            if (tag.platformText   != null) tag.platformText.enabled = textMode;
+            if (tag.nameText       != null) tag.nameText.enabled     = ntShowName;
+            if (tag.fpsText        != null) tag.fpsText.enabled      = ntShowFps;
+            if (tag.pingText       != null) tag.pingText.enabled     = ntShowPing;
+            if (tag.joinText       != null) tag.joinText.enabled     = ntShowJoin;
+        }
+
+        /// <summary>
+        /// Places a rect in a horizontal band measured in pixels from the canvas top.
+        /// <paramref name="x0"/>/<paramref name="x1"/> are horizontal anchors (0..1);
+        /// <paramref name="left"/>/<paramref name="right"/> are pixel insets from them
+        /// (right is usually negative). Both vertical anchors sit on the top edge, so the
+        /// band keeps its pixel height however tall the canvas grows.
+        /// </summary>
+        static void PlaceRow(RectTransform rt, float x0, float x1, float left, float right,
+            float top, float height)
+        {
+            rt.anchorMin = new Vector2(x0, 1f);
+            rt.anchorMax = new Vector2(x1, 1f);
+            rt.pivot     = new Vector2(0.5f, 0.5f);
+            rt.offsetMin = new Vector2(left,  -(top + height));
+            rt.offsetMax = new Vector2(right, -top);
         }
 
         // ── private helpers ──────────────────────────────────────────────────────
@@ -906,6 +1090,34 @@ namespace YizziCamModV2.Comps
             return null;
         }
 
+        /// <summary>
+        /// Resolves the best available display name for a player. Prefers the VRRig's
+        /// <c>playerNameVisible</c> — the exact sanitized name Gorilla Tag shows above the
+        /// player, and the field the game keeps populated from the networked NetPlayer even
+        /// when Photon's <c>NickName</c> has not synced yet. Falling back straight to
+        /// "P&lt;actor&gt;" whenever the Photon nickname was momentarily empty is what
+        /// produced the "P132" placeholders. Only if no real name is available anywhere do
+        /// we use that last-resort placeholder.
+        /// </summary>
+        internal static string ResolveDisplayName(int actorNumber, VRRig rig)
+        {
+            if (rig != null)
+            {
+                try
+                {
+                    string vis = rig.playerNameVisible;
+                    if (!string.IsNullOrWhiteSpace(vis)) return vis.Trim();
+                }
+                catch { }
+            }
+
+            var player = FindPhotonPlayer(actorNumber);
+            if (player != null && !string.IsNullOrWhiteSpace(player.NickName))
+                return player.NickName.Trim();
+
+            return "P" + actorNumber;
+        }
+
         void ClearAll()
         {
             foreach (var tag in _tags.Values)
@@ -913,6 +1125,12 @@ namespace YizziCamModV2.Comps
             _tags.Clear();
             _platformCache.Clear();
             _buildQueue.Clear();
+            _platformQueue.Clear();
+            _platformQueued.Clear();
+            _platformGuessRetryAt.Clear();
+            _platformGuessAttempts.Clear();
+            // Rigs are pooled between rooms, so rig-keyed data must not survive.
+            ClearRigCaches();
         }
 
         void OnDestroy()

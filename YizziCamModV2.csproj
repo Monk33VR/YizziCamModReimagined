@@ -9,6 +9,11 @@
     <NoWarn>CS0618;CS0649</NoWarn>
   </PropertyGroup>
 
+  <!-- Comps\CastingModel.cs is local-only (gitignored); code using it compiles only when present. -->
+  <PropertyGroup Condition="Exists('$(MSBuildThisFileDirectory)Comps\CastingModel.cs')">
+    <DefineConstants>$(DefineConstants);YIZZI_CASTING</DefineConstants>
+  </PropertyGroup>
+
   <PropertyGroup>
     <GameDir>C:\Program Files (x86)\Steam\steamapps\common\Gorilla Tag</GameDir>
     <ManagedDir>$(GameDir)\Gorilla Tag_Data\Managed</ManagedDir>
@@ -145,28 +150,31 @@
 
   <!-- Embedded asset bundles -->
   <ItemGroup>
-    <EmbeddedResource Include="..\Assets\YizziCamModV2.Assets.colorscreen">
+    <EmbeddedResource Include="Assets\YizziCamModV2.Assets.colorscreen">
       <LogicalName>YizziCamModV2.Assets.colorscreen</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\Assets\YizziCamModV2.Assets.yizzicam">
+    <EmbeddedResource Include="Assets\YizziCamModV2.Assets.yizzicam">
       <LogicalName>YizziCamModV2.Assets.yizzicam</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\Assets\Atlas.png">
+    <EmbeddedResource Include="Assets\Atlas.png">
       <LogicalName>YizziCamModV2.Assets.Atlas</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\Assets\platform_steam.png">
+    <EmbeddedResource Include="Assets\platform_steam.png">
       <LogicalName>YizziCamModV2.Assets.platform_steam</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\Assets\platform_meta.png">
+    <EmbeddedResource Include="Assets\platform_meta.png">
       <LogicalName>YizziCamModV2.Assets.platform_meta</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\Assets\platform_oculus_pc.png">
+    <EmbeddedResource Include="Assets\platform_oculus_pc.png">
       <LogicalName>YizziCamModV2.Assets.platform_oculus_pc</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\Assets\YizziTabletBevel.obj">
+    <EmbeddedResource Include="Assets\YizziTabletBevel.obj">
       <LogicalName>YizziCamModV2.Assets.YizziTabletBevel</LogicalName>
     </EmbeddedResource>
-    <EmbeddedResource Include="..\Assets\YizziCamGun.stl">
+    <EmbeddedResource Include="Assets\YizziTablet.stl">
+      <LogicalName>YizziCamModV2.Assets.YizziTablet</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Assets\YizziCamGun.stl">
       <LogicalName>YizziCamModV2.Assets.YizziCamGun</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
@@ -184,7 +192,7 @@
       Condition="!Exists('$(GameDir)')" />
     <PropertyGroup Condition="Exists('$(GameDir)')">
       <_YizziPdb>$(TargetDir)$(TargetName).pdb</_YizziPdb>
-      <_ModDir>$(BepInExPluginsDir)\YizziCameraModReimagend</_ModDir>
+      <_ModDir>$(BepInExPluginsDir)\YizziCamModReimagend</_ModDir>
       <_NowPlayingOut>$(_ModDir)\YizziNowPlaying</_NowPlayingOut>
     </PropertyGroup>
 
@@ -197,19 +205,20 @@
     <Message Importance="high" Text="YizziCamModReimagend → $(_ModDir)\$(TargetFileName)" Condition="Exists('$(GameDir)')" />
 
     <!-- Remove any stale root-level or old-subfolder copies -->
-    <Delete Files="$(BepInExPluginsDir)\$(TargetFileName)"                     Condition="Exists('$(BepInExPluginsDir)\$(TargetFileName)')" />
-    <Delete Files="$(BepInExPluginsDir)\$(TargetName).pdb"                     Condition="Exists('$(BepInExPluginsDir)\$(TargetName).pdb')" />
     <Delete Files="$(BepInExPluginsDir)\YizziCamModV2.dll"                     Condition="Exists('$(BepInExPluginsDir)\YizziCamModV2.dll')" />
     <Delete Files="$(BepInExPluginsDir)\YizziCamGun.obj"                       Condition="Exists('$(BepInExPluginsDir)\YizziCamGun.obj')" />
     <Delete Files="$(BepInExPluginsDir)\YizziTabletBevel.obj"                  Condition="Exists('$(BepInExPluginsDir)\YizziTabletBevel.obj')" />
     <Delete Files="$(_ModDir)\YizziCamGun.obj"                                Condition="Exists('$(_ModDir)\YizziCamGun.obj')" />
     <Delete Files="$(_ModDir)\YizziTabletBevel.obj"                           Condition="Exists('$(_ModDir)\YizziTabletBevel.obj')" />
-    <Delete Files="$(BepInExPluginsDir)\YizziCamModReimagend\$(TargetFileName)" Condition="Exists('$(BepInExPluginsDir)\YizziCamModReimagend\$(TargetFileName)')" />
-    <Delete Files="$(BepInExPluginsDir)\YizziCamModReimagend\$(TargetName).pdb" Condition="Exists('$(BepInExPluginsDir)\YizziCamModReimagend\$(TargetName).pdb')" />
+    <!-- Old loose root copies (the mod would load twice); the helper is rebuilt into the mod folder.
+         Profiles/config are moved into the mod folder by the mod itself on its next start. -->
+    <Delete Files="$(BepInExPluginsDir)\$(TargetFileName)"                     Condition="Exists('$(BepInExPluginsDir)\$(TargetFileName)')" />
+    <Delete Files="$(BepInExPluginsDir)\$(TargetName).pdb"                     Condition="Exists('$(BepInExPluginsDir)\$(TargetName).pdb')" />
     <RemoveDir Directories="$(BepInExPluginsDir)\YizziNowPlaying"              Condition="Exists('$(BepInExPluginsDir)\YizziNowPlaying')" />
+    <RemoveDir Directories="$(BepInExPluginsDir)\YizziCameraModReimagend"      Condition="Exists('$(BepInExPluginsDir)\YizziCameraModReimagend')" />
 
     <!-- Build and deploy the NowPlayingHelper nested inside the mod folder -->
-    <Exec Command="C:\Users\Monk\.dotnet\dotnet.exe publish &quot;$(MSBuildThisFileDirectory)NowPlayingHelper\NowPlayingHelper.csproj&quot; -c Release -o &quot;$(_NowPlayingOut)&quot; --nologo -v q"
+    <Exec Command="dotnet publish &quot;$(MSBuildThisFileDirectory)NowPlayingHelper\NowPlayingHelper.csproj&quot; -c Release -o &quot;$(_NowPlayingOut)&quot; --nologo -v q"
           Condition="Exists('$(GameDir)')"
           IgnoreExitCode="true" />
     <Message Importance="high" Text="YizziNowPlaying → $(_NowPlayingOut)" Condition="Exists('$(GameDir)')" />

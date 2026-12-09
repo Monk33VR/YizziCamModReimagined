@@ -15,6 +15,7 @@ namespace YizziCamModV2
     {
         void Awake()
         {
+            ModPaths.MigrateLegacyFiles();
             HarmonyPatches.ApplyHarmonyPatches();
             DontDestroyOnLoad(this);
         }

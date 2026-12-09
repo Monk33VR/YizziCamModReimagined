@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Text.RegularExpressions;
 using System.Collections.Generic;
@@ -19,7 +19,7 @@ using YizziCamModV2.Comps;
 #pragma warning disable CS0618
 namespace YizziCamModV2
 {
-    public class CameraController : MonoBehaviour
+    public partial class CameraController : MonoBehaviour
     {
         public static CameraController Instance;
         public GameObject CameraTablet;
@@ -103,11 +103,7 @@ namespace YizziCamModV2
         // ── Profile system ────────────────────────────────────────────────────────
         public const int ProfileSlotCount = 4;
 
-        static string ProfilesFolder =>
-            System.IO.Path.Combine(
-                System.IO.Path.GetDirectoryName(
-                    System.Reflection.Assembly.GetExecutingAssembly().Location),
-                "YizziCamProfiles");
+        static string ProfilesFolder => ModPaths.File("YizziCamProfiles");
 
         static string ProfilePath(int slot) =>
             System.IO.Path.Combine(ProfilesFolder, $"Profile{slot + 1}.json");
@@ -120,6 +116,7 @@ namespace YizziCamModV2
             public bool   fpvRollLock      = false;
             public bool   fpvClipping      = false;
             public float  clipTrailAmount  = 1.0f;
+            public float  clipMinSpeed     = 0f;
             public bool   fpvHideHead      = false;
             public bool   fpvHideCosmetics = false;
             public bool   camDisconnect    = false;
@@ -152,6 +149,7 @@ namespace YizziCamModV2
                 sw.WriteLine("fpvRollLock="     + B(fpvRollLock));
                 sw.WriteLine("fpvClipping="     + B(fpvClipping));
                 sw.WriteLine("clipTrailAmount=" + clipTrailAmount.ToString("F2"));
+                sw.WriteLine("clipMinSpeed="    + clipMinSpeed.ToString("F1"));
                 sw.WriteLine("fpvHideHead="     + B(fpvHideHead));
                 sw.WriteLine("fpvHideCosmetics="+ B(fpvHideCosmetics));
                 sw.WriteLine("camDisconnect="   + B(camDisconnect));
@@ -188,6 +186,7 @@ namespace YizziCamModV2
                         case "fpvRollLock":      p.fpvRollLock      = PB(val);                break;
                         case "fpvClipping":      p.fpvClipping      = PB(val);                break;
                         case "clipTrailAmount":  float.TryParse(val, out p.clipTrailAmount); break;
+                        case "clipMinSpeed":     float.TryParse(val, out p.clipMinSpeed);    break;
                         case "fpvHideHead":      p.fpvHideHead      = PB(val);                break;
                         case "fpvHideCosmetics": p.fpvHideCosmetics = PB(val);                break;
                         case "camDisconnect":    p.camDisconnect    = PB(val);                break;
@@ -232,6 +231,7 @@ namespace YizziCamModV2
                 fpvRollLock      = fpvRollLock,
                 fpvClipping      = fpvClipping,
                 clipTrailAmount  = clipTrailAmount,
+                clipMinSpeed     = clipMinSpeed,
                 fpvHideHead      = fpvHideHead,
                 fpvHideCosmetics = fpvHideFaceCosmetics,
                 camDisconnect    = camDisconnect,
@@ -272,16 +272,16 @@ namespace YizziCamModV2
             fpvOffsetZ           = p.fpvOffsetZ;
             fpvRollLock          = p.fpvRollLock;
             fpvClipping          = p.fpvClipping;
-            clipTrailAmount      = Mathf.Clamp(p.clipTrailAmount, 0.1f, 5.0f);
+            clipTrailAmount      = Mathf.Clamp(p.clipTrailAmount, ClipTrailMin, ClipTrailMax);
             fpvHideHead          = p.fpvHideHead;
             fpvHideFaceCosmetics = p.fpvHideCosmetics;
             camDisconnect        = p.camDisconnect;
             fpvRawRotation       = p.fpvRawRotation;
             lockSummon           = p.lockSummon;
-            smoothing            = p.smoothing;
-
-            // Apply hide-head state
-            ApplyHideHead(fpvHideHead);
+            smoothing            = NormalizeSmoothing(p.smoothing);
+            if (SmoothText != null) SmoothText.text = SmoothingLabel();
+            SetClipMinSpeed(p.clipMinSpeed);
+            PlayerPrefs.SetInt("YizziCamDis", camDisconnect ? 1 : 0);
 
             // World / UI fields
             var ui = GetComponent<Comps.UI>();
@@ -309,13 +309,7 @@ namespace YizziCamModV2
             }
 
             // Sync all UI status texts
-            if (ClipLagStatusText  != null) ClipLagStatusText.text  = fpvClipping ? "CLIP:ON" : "CLIP:OFF";
-            if (ClipTrailValueText != null) ClipTrailValueText.text = clipTrailAmount.ToString("F1");
-            if (GenFpZValueText    != null) GenFpZValueText.text    = $"Z:{fpvOffsetZ:F2}";
-            if (GenFpYValueText    != null) GenFpYValueText.text    = $"Y:{fpvOffsetY:F2}";
-            if (CamHideHeadText    != null) CamHideHeadText.text    = fpvHideHead ? "HEAD:ON" : "HEAD:OFF";
-            if (CamHideFaceCosText != null) CamHideFaceCosText.text = fpvHideFaceCosmetics ? "COSM:ON" : "COSM:OFF";
-            if (GenRollLockText    != null) GenRollLockText.text    = fpvRollLock ? "ROLL:ON" : "ROLL:OFF";
+            SyncCameraPageTexts();
             SyncGeneralPageStatusTexts();
             RefreshGenProfileLabel();
         }
@@ -398,9 +392,7 @@ namespace YizziCamModV2
         Vector3 tpCamDefaultLocalPos;
         Vector3 tpCamOrigLocalPos; // without CamPovForwardNudge
         Quaternion tpCamDefaultLocalRot;
-        public float smoothing = 0.05f;
-        // Tracks FPV state to auto-hide/show gorilla head on transitions
-        bool _fpvHeadHidden = false;
+        public float smoothing = 4f;
         bool _fpvEnteredState = false;
         
         // Cached list of all renderers on CameraTablet (populated once, reused)
@@ -770,9 +762,20 @@ namespace YizziCamModV2
         {
             _activeTheme = themeName;
             if (ThemStatusText != null)
-                ThemStatusText.text = themeName == "bevel" ? "THEME:BVL" : "THEME:DEF";
+                ThemStatusText.text = themeName == "green" ? "THEME:GRN"
+                                    : themeName == "bevel" ? "THEME:BVL" : "THEME:DEF";
             if (_themeActiveLabel != null)
-                _themeActiveLabel.text = themeName == "bevel" ? "ACTIVE: BEVEL" : "ACTIVE: DEFAULT";
+                _themeActiveLabel.text = themeName == "green" ? "ACTIVE: GREEN"
+                                       : themeName == "bevel" ? "ACTIVE: BEVEL" : "ACTIVE: DEFAULT";
+
+            bool useGreen = themeName == "green";
+            // GREEN rides on the DEFAULT geometry pass: that restores the original meshes,
+            // positions and scales, so NO BUTTON MOVES. GreenTheme then swaps only the
+            // meshes for flat generated rectangles - it never touches a transform.
+            // (Deliberately NOT "bevel": the bevel pass nudges back/unpin buttons and the
+            //  page titles, which would move things.)
+            // (GreenTheme.Apply below then flattens the meshes.)
+            if (useGreen) themeName = "default";
 
             // ── Tablet body ───────────────────────────────────────────────────────
             var tabletBodyGO = GameObject.Find("CameraTablet(Clone)/Tablet");
@@ -880,6 +883,10 @@ namespace YizziCamModV2
                     tc.localScale    = oScale;
                 }
             }
+
+            // Materials / borders / fonts / grips. Done LAST so the border shells
+            // copy the final meshes that the geometry pass above just applied.
+            Comps.GreenTheme.Apply(useGreen, Buttons);
         }
 
         static Mesh _origButtonMesh;
@@ -1033,11 +1040,12 @@ namespace YizziCamModV2
             // (RenderPipelineManager.beginCameraRendering) so the correct head position
             // is always the absolute last thing written before each camera draws.
             Camera.onPreRender += FpvPreRenderPin;
-            Camera.onPreRender += MirrorPreRender;
-            Camera.onPostRender += MirrorPostRender;
+            Camera.onPreCull += FeedPreCull;
+            Camera.onPostRender += FeedPostRender;
             RenderPipelineManager.beginCameraRendering += FpvBeginCameraRendering;
-            RenderPipelineManager.beginCameraRendering += MirrorBeginCameraRendering;
-            RenderPipelineManager.endCameraRendering += MirrorEndCameraRendering;
+            RenderPipelineManager.beginCameraRendering += FeedBeginCameraRendering;
+            RenderPipelineManager.endCameraRendering += FeedEndCameraRendering;
+            Application.onBeforeRender += LockSummonBeforeRender;
 
             // Capture original meshes so the Default theme can restore them.
             var tabletBodyGO = GameObject.Find("CameraTablet(Clone)/Tablet");
@@ -1074,17 +1082,40 @@ namespace YizziCamModV2
                 }
             }
 
+            // MiscPage / MainPage are inactive by now, so GameObject.Find can't see their children.
+            RemoveGreenScreenFromMiscPage();
+            AddMiscPageCredit();
+
+            // "-  NEAR CLIP  +" is wider than its prefab rect, so the "+" wrapped onto a
+            // truncated second line and vanished.
+            var nearClipLabel = MainPage.transform.Find("Canvas/NearClipText")?.GetComponent<Text>();
+            if (nearClipLabel != null) nearClipLabel.horizontalOverflow = HorizontalWrapMode.Overflow;
+            if (NearClipText != null) NearClipText.text = FormatNearClip(TabletCamera.nearClipPlane);
+
+            LoadExtraPrefs();
+            ResolveControlsLabel();
+            if (SmoothText != null) SmoothText.text = SmoothingLabel();
+            SyncMiscPageTexts();
+            SyncCameraPageTexts();
+            SyncGeneralPageStatusTexts();
+
             init = true;
         }
 
         void OnDestroy()
         {
             Camera.onPreRender -= FpvPreRenderPin;
-            Camera.onPreRender -= MirrorPreRender;
-            Camera.onPostRender -= MirrorPostRender;
+            Camera.onPreCull -= FeedPreCull;
+            Camera.onPostRender -= FeedPostRender;
             RenderPipelineManager.beginCameraRendering -= FpvBeginCameraRendering;
-            RenderPipelineManager.beginCameraRendering -= MirrorBeginCameraRendering;
-            RenderPipelineManager.endCameraRendering -= MirrorEndCameraRendering;
+            RenderPipelineManager.beginCameraRendering -= FeedBeginCameraRendering;
+            RenderPipelineManager.endCameraRendering -= FeedEndCameraRendering;
+            Application.onBeforeRender -= LockSummonBeforeRender;
+            EndFeedHide();
+            RestoreFeedCanvasLayers();
+            ReleaseAllHeadless();
+            if (_ccPreviewCam != null) Destroy(_ccPreviewCam.gameObject);
+            if (_ccPreviewRT != null) _ccPreviewRT.Release();
         }
 
         // Shared logic: pin cam to FPV head position right before it draws.
@@ -1092,80 +1123,24 @@ namespace YizziCamModV2
         {
             if (cam != ThirdPersonCamera && cam != TabletCamera) return;
             if (!init || FirstPersonCameraGO == null) return;
-            if (!fpv) return;
+            // FPV, or cam-dis tracking the head (not TPV / Follow Player / camera POV).
+            bool camDisHead = !fpv && CamDisHeadTracking && !lockSummonActive;
+            if (!fpv && !camDisHead) return;
 
-            // ── Position pin ─────────────────────────────────────────────────────────
+            // This callback fires after ALL LateUpdates (including the game's own
+            // shoulder-camera scripts), so nothing can undo the pin before the frame draws.
             var basePos = camDisconnect
                 ? CameraFollower.transform.position
                 : FirstPersonCameraGO.transform.position;
             var pos = basePos
                       + Vector3.up                            * fpvOffsetY
-                      + FirstPersonCameraGO.transform.forward * fpvOffsetZ;
-            if (fpvClipping && !lockSummonActive)
-            {
-                if (!_clipInitialized) { _clipCurrentPos = pos; _clipVelocity = Vector3.zero; _clipInitialized = true; }
+                      + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+            cam.transform.position = ClippedLensPos(pos);
 
-                if (Time.frameCount != _clipFrame)
-                {
-                    _clipFrame = Time.frameCount;
-                    if (Player.Instance != null
-                        && (Player.Instance.LeftHand.wasColliding || Player.Instance.RightHand.wasColliding))
-                    {
-                        float f = Mathf.Clamp01(smoothing * 9f);
-                        float ct = Mathf.Clamp01((Mathf.Lerp(0.11f, 0.05f, Mathf.Pow(f, 2f)) - 0.008740158f) / 0.010488189f);
-                        float num = Mathf.Lerp(0.12f, 0.05f, ct);
-                        float smoothTime = num * (Time.deltaTime * 26.75f) * clipTrailAmount;
-                        _clipCurrentPos = Vector3.SmoothDamp(_clipCurrentPos, pos, ref _clipVelocity, smoothTime);
-                    }
-                    else
-                    {
-                        _clipCurrentPos = pos;
-                        _clipVelocity = Vector3.zero;
-                    }
-                }
-                cam.transform.position = _clipCurrentPos;
-            }
-            else
-            {
-                cam.transform.position = pos;
-            }
-
-            // ── Rotation: accumulate smoothing here, not in LateUpdate ───────────────
-            // This callback fires after ALL LateUpdates (including the game's own
-            // shoulder-camera scripts that overwrite ThirdPersonCameraGO.rotation).
-            // Accumulating here means nothing can undo the result before the frame draws.
-            //
-            // Guard with frameCount so the lerp step runs exactly once per frame even
-            // though this callback fires once per camera (TabletCamera + ThirdPersonCamera).
             var headRot = camDisconnect
                 ? CameraFollower.transform.rotation
                 : FirstPersonCameraGO.transform.rotation;
-
-            if (Time.frameCount != _fpvSmoothedFrame)
-            {
-                _fpvSmoothedFrame = Time.frameCount;
-
-                bool snap = !_fpvSmoothedInit || fpvRawRotation;
-                if (snap)
-                {
-                    _fpvSmoothedRot  = headRot;
-                    _fpvSmoothedInit = true;
-                }
-                else
-                {
-                    float t = 1f - Mathf.Pow(1f - Mathf.Clamp01(smoothing), Time.deltaTime * 90f);
-                    _fpvSmoothedRot = Quaternion.Lerp(_fpvSmoothedRot, headRot, t);
-                }
-            }
-
-            var rot = _fpvSmoothedRot;
-            if (fpvRollLock)
-            {
-                var fwd = rot * Vector3.forward;
-                if (fwd.sqrMagnitude > 0.001f)
-                    rot = Quaternion.LookRotation(fwd, Vector3.up);
-            }
-            cam.transform.rotation = rot;
+            cam.transform.rotation = ApplyRollLock(StepSmoothedRot(headRot));
         }
 
         /// <summary>BiRP: fires immediately before each camera renders.</summary>
@@ -1173,33 +1148,6 @@ namespace YizziCamModV2
 
         /// <summary>URP: fires immediately before each camera renders.</summary>
         void FpvBeginCameraRendering(ScriptableRenderContext ctx, Camera cam) => ApplyFpvPin(cam);
-
-        // When a non-mod camera (e.g. mirror) is about to render while we've hidden
-        // the head for FPV, temporarily restore head visibility so it appears in the
-        // reflection.  The post-render callback hides it again.
-        bool _mirrorHeadRestored;
-        void MirrorShowHead(Camera cam)
-        {
-            _mirrorHeadRestored = false;
-            if (!_fpvHeadHidden) return;
-            if (cam == ThirdPersonCamera || cam == TabletCamera) return;
-            ApplyHideHeadOnRig(GorillaTagger.Instance?.offlineVRRig, false);
-            var online = GetOnlineLocalVRRig();
-            if (online != null) ApplyHideHeadOnRig(online, false);
-            _mirrorHeadRestored = true;
-        }
-        void MirrorHideHead(Camera cam)
-        {
-            if (!_mirrorHeadRestored) return;
-            _mirrorHeadRestored = false;
-            ApplyHideHeadOnRig(GorillaTagger.Instance?.offlineVRRig, true);
-            var online = GetOnlineLocalVRRig();
-            if (online != null) ApplyHideHeadOnRig(online, true);
-        }
-        void MirrorPreRender(Camera cam) => MirrorShowHead(cam);
-        void MirrorPostRender(Camera cam) => MirrorHideHead(cam);
-        void MirrorBeginCameraRendering(ScriptableRenderContext ctx, Camera cam) => MirrorShowHead(cam);
-        void MirrorEndCameraRendering(ScriptableRenderContext ctx, Camera cam) => MirrorHideHead(cam);
 
         public enum TPVModes
         {
@@ -1267,18 +1215,16 @@ namespace YizziCamModV2
                     _fpvLsDetached = true;
                 }
 
+                if (fpv || tpv || fp) camPov = false;
+
                 if (fpv && !_fpvEnteredState)
                 {
                     _fpvEnteredState = true;
                     _clipInitialized = false;
-                    ApplyHideHead(false);
-                    ApplyHideFaceCosmetics(false);
                 }
                 else if (!fpv && _fpvEnteredState)
                 {
                     _fpvEnteredState = false;
-                    ApplyHideHead(false);
-                    ApplyHideFaceCosmetics(false);
                 }
 
                 if (fpv)
@@ -1293,23 +1239,13 @@ namespace YizziCamModV2
                         // follows the floating/throwing tablet model.
                         var lensTarget = fpvHeadPos
                             + Vector3.up                            * fpvOffsetY
-                            + FirstPersonCameraGO.transform.forward * fpvOffsetZ;
+                            + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
                         TabletCameraGO.transform.position      = lensTarget;
                         ThirdPersonCameraGO.transform.position = lensTarget;
                         // Compute smoothed rotation (used for both hidden and free-tablet FPV).
                         // ApplyFpvPin re-applies this via its own accumulator before render,
                         // but we also write it here so TabletCameraGO (tablet screen) is consistent.
-                        Quaternion targetRot;
-                        if (fpvRawRotation)
-                        {
-                            targetRot = fpvRot;
-                        }
-                        else
-                        {
-                            float _st = 1f - Mathf.Pow(1f - Mathf.Clamp01(smoothing), Time.deltaTime * 90f);
-                            if (!_fpvSmoothedInit) { _fpvSmoothedRot = fpvRot; _fpvSmoothedInit = true; }
-                            targetRot = Quaternion.Lerp(_fpvSmoothedRot, fpvRot, _st);
-                        }
+                        Quaternion targetRot = StepSmoothedRot(fpvRot);
 
                         if (!lockSummonActive && !_fpvFreeTablet)
                         {
@@ -1393,6 +1329,7 @@ namespace YizziCamModV2
                         if (_tabletExiled)
                             _tabletExiled = false;
                         lockSummonActive = true;
+                        _lsAnchored      = false;
                         fp             = false;
                         flipped        = false;
                         // Capture whether this summon came from free-tablet mode (regular summon
@@ -1441,7 +1378,7 @@ namespace YizziCamModV2
                         {
                             var summonLens = head.position
                                 + Vector3.up                            * fpvOffsetY
-                                + FirstPersonCameraGO.transform.forward * fpvOffsetZ;
+                                + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
                             TabletCameraGO.transform.position      = summonLens;
                             ThirdPersonCameraGO.transform.position = summonLens;
                             TabletCameraGO.transform.rotation      = FirstPersonCameraGO.transform.rotation;
@@ -1494,9 +1431,8 @@ namespace YizziCamModV2
                     ResetTabletCamera();
                 }
 
-                // Keep camera locked in front of player while lock-summon is active.
-                // Uses smooth lerp so small wobbles don't move the camera — only deliberate
-                // side-to-side (yaw) turns will gradually reposition it.
+                // Keep the camera rigidly locked to the head while lock-summon is active
+                // (re-applied in Application.onBeforeRender with the final head pose).
                 if (lockSummonActive && CameraTablet.transform.parent == null)
                 {
                     // Handle grab & throw of the camera model
@@ -1504,18 +1440,7 @@ namespace YizziCamModV2
 
                     // While tablet is in mid-throw, skip the follow code so physics wins
                     if (!_camThrowing)
-                    {
-                        // Tablet body: smooth yaw-only follow (ignores pitch)
-                        var lsHead  = Player.Instance.headCollider.transform;
-                        var flatFwd = new Vector3(lsHead.forward.x, 0f, lsHead.forward.z);
-                        if (flatFwd.sqrMagnitude < 0.0001f) flatFwd = Vector3.forward;
-                        else flatFwd.Normalize();
-                        Vector3 targetPos = lsHead.position + flatFwd * 0.5f;
-                        CameraTablet.transform.position = Vector3.Lerp(
-                            CameraTablet.transform.position, targetPos, 0.03f);
-                        CameraTablet.transform.rotation = Quaternion.Slerp(
-                            CameraTablet.transform.rotation, Quaternion.LookRotation(flatFwd), 0.03f);
-                    }
+                        PinLockSummonToHead();
 
                     // ── Post-movement FPV pin ────────────────────────────────────────
                     // The FPV block at the top of LateUpdate pinned the cameras BEFORE
@@ -1526,28 +1451,13 @@ namespace YizziCamModV2
                     {
                         var pinPos = FirstPersonCameraGO.transform.position
                                      + Vector3.up                            * fpvOffsetY
-                                     + FirstPersonCameraGO.transform.forward * fpvOffsetZ;
+                                     + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
                         TabletCameraGO.transform.position      = pinPos;
                         ThirdPersonCameraGO.transform.position = pinPos;
                     }
                 }
                 if (fp && !lockSummonActive)
-                {
-                    TabletCameraGO.transform.localPosition = tabletCamOrigLocalPos;
-                    ThirdPersonCameraGO.transform.localPosition = tpCamOrigLocalPos;
-                    CameraTablet.transform.LookAt(2f * CameraTablet.transform.position - CameraFollower.transform.position);
-                    if (!flipped)
-                    {
-                        flipped = true;
-                        ThirdPersonCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
-                        TabletCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
-                    }
-                    dist = Vector3.Distance(CameraFollower.transform.position, CameraTablet.transform.position);
-                    if (dist > minDist)
-                    {
-                        CameraTablet.transform.position = Vector3.Lerp(CameraTablet.transform.position, CameraFollower.transform.position, fpspeed);
-                    }
-                }
+                    UpdateFollowPlayer();
                 // Run whenever tpv is on, regardless of lock-summon or cam-dis state.
                 if (tpv)
                 {
@@ -1634,29 +1544,19 @@ namespace YizziCamModV2
                 // don't want cam-dis to pull them back to the head position.
                 // Also skip when FP mode is on — cameras should ride the tablet as children,
                 // giving the "camera's own POV" as it follows the player.
-                if (camDisconnect && !tpv && !fp)
+                // Also skipped in camera POV (Flip / cam-dis turned off), where the lens
+                // rides the camera model.
+                if (CamDisHeadTracking)
                 {
                     var camBase = fpv
                         ? FirstPersonCameraGO.transform.position
                         : CameraFollower.transform.position;
                     var camTarget = camBase
                           + Vector3.up                             * fpvOffsetY
-                          + FirstPersonCameraGO.transform.forward  * fpvOffsetZ;
+                          + FpvOffsetForward()  * fpvOffsetZ + FpvPivotCorrection();
                     TabletCameraGO.transform.position = camTarget;
                     ThirdPersonCameraGO.transform.position = camTarget;
-                    // During a throw the tablet tumbles, so TabletCameraGO.rotation is
-                    // wildly wrong — skip the lerp and snap straight to the head rotation.
-                    float cdSmooth = smoothing;
-                    float _sdt = 1f - Mathf.Pow(1f - Mathf.Clamp01(cdSmooth), Time.deltaTime * 90f);
-                    Quaternion camDisRot = (fpvRawRotation || _camThrowing)
-                        ? CameraFollower.transform.rotation
-                        : Quaternion.Lerp(_fpvSmoothedInit ? _fpvSmoothedRot : CameraFollower.transform.rotation, CameraFollower.transform.rotation, _sdt);
-                    if (fpvRollLock)
-                    {
-                        var fwd = camDisRot * Vector3.forward;
-                        if (fwd.sqrMagnitude > 0.001f)
-                            camDisRot = Quaternion.LookRotation(fwd, Vector3.up);
-                    }
+                    Quaternion camDisRot = ApplyRollLock(StepSmoothedRot(CameraFollower.transform.rotation));
                     TabletCameraGO.transform.rotation      = camDisRot;
                     ThirdPersonCameraGO.transform.rotation = camDisRot;
                 }
@@ -1667,14 +1567,14 @@ namespace YizziCamModV2
                 // in standalone cam-dis mode (fpv may be false when tablet is detached).
                 // When FP mode is on with cam-dis, skip the cam-dis half of this override
                 // (cameras should ride the tablet, not be forced to the head).
-                if ((fpv || (camDisconnect && !fp)) && !lockSummonActive && !tpv)
+                if ((fpv || CamDisHeadTracking) && !lockSummonActive && !tpv)
                 {
                     var lensBase = fpv
                         ? FirstPersonCameraGO.transform.position
                         : CameraFollower.transform.position;
                     var lensPos = lensBase
                                   + Vector3.up                            * fpvOffsetY
-                                  + FirstPersonCameraGO.transform.forward * fpvOffsetZ;
+                                  + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
                     TabletCameraGO.transform.position     = lensPos;
                     ThirdPersonCameraGO.transform.position = lensPos;
                     // Rotation: only strip roll when roll-lock is on, applied on top of
@@ -1700,10 +1600,12 @@ namespace YizziCamModV2
                 {
                     var finalLens = FirstPersonCameraGO.transform.position
                                     + Vector3.up                            * fpvOffsetY
-                                    + FirstPersonCameraGO.transform.forward * fpvOffsetZ;
+                                    + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
                     TabletCameraGO.transform.position      = finalLens;
                     ThirdPersonCameraGO.transform.position = finalLens;
                 }
+
+                LateUpdateExtras();
             }
         }
         public void LobbyHop()
@@ -1867,6 +1769,7 @@ namespace YizziCamModV2
 
         public void ResetTabletCamera()
         {
+            ReattachCameras();
             TabletCameraGO.transform.localPosition = tabletCamDefaultLocalPos;
             TabletCameraGO.transform.localRotation = tabletCamDefaultLocalRot;
             ThirdPersonCameraGO.transform.localPosition = tpCamDefaultLocalPos;
@@ -1920,7 +1823,7 @@ namespace YizziCamModV2
                 case "cameraclip":
                     MainPage.SetActive(false);
                     CameraClipPage.SetActive(true);
-                    if (ClipLagStatusText != null) ClipLagStatusText.text = fpvClipping ? "CLIP:ON" : "CLIP:OFF";
+                    SyncCameraPageTexts();
                     SyncSubPageUnpin("CameraClipBtn");
                     break;
                 case "general":
@@ -2012,7 +1915,7 @@ namespace YizziCamModV2
                 {
                     var throwLensPos = FirstPersonCameraGO.transform.position
                                        + Vector3.up                            * fpvOffsetY
-                                       + FirstPersonCameraGO.transform.forward * fpvOffsetZ;
+                                       + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
                     var throwLensRot = FirstPersonCameraGO.transform.rotation;
                     TabletCameraGO.transform.position      = throwLensPos;
                     ThirdPersonCameraGO.transform.position = throwLensPos;
@@ -2184,9 +2087,10 @@ namespace YizziCamModV2
             _brReflected = true;
             var t = typeof(VRRig).Assembly.GetType("GorillaBodyRenderer") ?? Type.GetType("GorillaBodyRenderer");
             if (t == null) return;
-            _brBodyDefault  = t.GetField("bodyDefault",  BindingFlags.Public | BindingFlags.Instance);
-            _brBodyNoHead   = t.GetField("bodyNoHead",   BindingFlags.Public | BindingFlags.Instance);
-            _brFaceRenderer = t.GetField("faceRenderer", BindingFlags.Public | BindingFlags.Instance);
+            const BindingFlags any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _brBodyDefault  = t.GetField("bodyDefault",  any);   // private in GorillaBodyRenderer
+            _brBodyNoHead   = t.GetField("bodyNoHead",   any);   // private in GorillaBodyRenderer
+            _brFaceRenderer = t.GetField("faceRenderer", any);
         }
 
         // Find the head bone in a rig's main skinned mesh (for bone-scale head hiding)
@@ -2411,8 +2315,8 @@ namespace YizziCamModV2
             var ui = GetComponent<UI>();
             if (GenWatermarkText != null)
                 GenWatermarkText.text = (ui != null && ui.showWatermark) ? "WMRK:ON" : "WMRK:OFF";
-            if (GenRawRotText != null)
-                GenRawRotText.text = fpvRawRotation ? "RAW:ON" : "RAW:OFF";
+            if (GenHideCamText != null)
+                GenHideCamText.text = hideCameraModelFromFeed ? "CAM:HIDDEN" : "CAM:SHOWN";
             if (GenSummonText != null)
             {
                 int sm = InputManager.instance != null ? InputManager.instance.summonInputMode : 0;
@@ -2468,18 +2372,7 @@ namespace YizziCamModV2
                     break;
                 case "CameraClipBtn":
                     CameraClipPage.SetActive(true);
-                    if (ClipLagStatusText != null)
-                        ClipLagStatusText.text = fpvClipping ? "CLIP:ON" : "CLIP:OFF";
-                    if (CamHideHeadText != null)
-                        CamHideHeadText.text = fpvHideHead ? "HEAD:ON" : "HEAD:OFF";
-                    if (GenRollLockText != null)
-                        GenRollLockText.text = fpvRollLock ? "ROLL:ON" : "ROLL:OFF";
-                    if (CamHideFaceCosText != null)
-                        CamHideFaceCosText.text = fpvHideFaceCosmetics ? "COSM:ON" : "COSM:OFF";
-                    if (GenFpYValueText != null)
-                        GenFpYValueText.text = $"FP Y: {fpvOffsetY:F2}";
-                    if (GenFpZValueText != null)
-                        GenFpZValueText.text = $"FP Z: {fpvOffsetZ:F2}";
+                    SyncCameraPageTexts();
                     CameraClipPage.transform.Find("UnpinButton")?.gameObject.SetActive(true);
                     break;
                 case "GeneralBtn":
@@ -2753,16 +2646,6 @@ namespace YizziCamModV2
 
             GeneralPage = CreateSubPage(backTemplate, "GeneralPage", "GenBackButton", "GENERAL");
             PopulateGeneralPage(GeneralPage, backTemplate);
-
-            ThemesPage = CreateSubPage(backTemplate, "ThemesPage", "ThemesBackButton", "THEMES");
-            PopulateThemesPage(ThemesPage, backTemplate);
-            // Themes page doesn't use pinning — remove its unpin button entirely
-            var themesUnpin = ThemesPage.transform.Find("UnpinButton");
-            if (themesUnpin != null)
-            {
-                Buttons.Remove(themesUnpin.gameObject);
-                Destroy(themesUnpin.gameObject);
-            }
 
             ProfilePage = CreateSubPage(backTemplate, "ProfilePage", "ProfBackButton", "PROFILES");
             PopulateProfilePage(ProfilePage, backTemplate);
@@ -3040,13 +2923,13 @@ namespace YizziCamModV2
                 var summaryCanvasGO = new GameObject("WardrobeSummaryCanvas");
                 summaryCanvasGO.transform.SetParent(page.transform, false);
                 summaryCanvasGO.transform.localPosition =
-                    basePos + new Vector3(-0.025f, 0.38f + yNudgeDown, -0.28f);
+                    basePos + new Vector3(-0.025f, 0.405f + yNudgeDown, -0.28f);
                 summaryCanvasGO.transform.localRotation = Quaternion.Euler(0f, 90f, 0f);
                 summaryCanvasGO.transform.localScale = Vector3.one * 0.003f;
                 summaryCanvasGO.AddComponent<Canvas>();
                 summaryCanvasGO.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
                 var rt = summaryCanvasGO.GetComponent<RectTransform>();
-                rt.sizeDelta = new Vector2(210f, 185f);
+                rt.sizeDelta = new Vector2(210f, 165f);
                 var textGO = new GameObject("SummaryText");
                 textGO.transform.SetParent(summaryCanvasGO.transform, false);
                 var textRT = textGO.AddComponent<RectTransform>();
@@ -3107,6 +2990,26 @@ namespace YizziCamModV2
             Buttons.Add(handBtn);
             handBtn.AddComponent<YzGButton>();
 
+            // Game setting: show your own hat/face cosmetics in first person.
+            {
+                var hatBtn = Instantiate(btnTemplate, page.transform);
+                hatBtn.name = "WBHatViewBtn";
+                // Same row, size and spacing as WEAR 1/2/3, one column left of WEAR 1.
+                hatBtn.transform.localPosition = basePos + new Vector3(0f, yWear, rzWear1 - (rzWear2 - rzWear1));
+                AddButtonLabel(hatBtn, "");
+                var hatLbl = hatBtn.GetComponentInChildren<Text>(true);
+                if (hatLbl != null)
+                {
+                    hatLbl.resizeTextForBestFit = true;
+                    hatLbl.resizeTextMinSize    = 8;
+                    hatLbl.resizeTextMaxSize    = TabletWorldButtonFontSize;
+                }
+                WBHatViewText = hatLbl;
+                Buttons.Add(hatBtn);
+                hatBtn.AddComponent<YzGButton>();
+                SyncWardrobeHatViewText();
+            }
+
             var tw = page.GetComponent<TabletWardrobe>();
             if (tw == null)
                 tw = page.AddComponent<TabletWardrobe>();
@@ -3117,27 +3020,28 @@ namespace YizziCamModV2
 
         void PopulateGeneralPage(GameObject page, GameObject btnTemplate)
         {
-            // ── Layout constants ──────────────────────────────────────────────────────
-            // Row 1 (3 buttons): WATERMARK · SUMMON KEY · RAW ROTATION
-            // Row 2 (2 buttons): CAM DIS · LOCK SUMMON  (centred)
+            // ── Layout ────────────────────────────────────────────────────────────────
+            // Row 1: WATERMARK · SUMMON KEY · HIDE CAM
+            // Row 2: CAM DIS   · LOCK SUMMON · PROFILE
+            // Both rows share the same three columns, 0.40 apart, so status labels
+            // (font 18, ≤ 11 chars) never reach the neighbouring column.
             var bp = btnTemplate.transform.localPosition;
 
-            const float rowTopBtn    =  0.58f;   // button Y, top row (4 buttons)
-            const float rowTopStatus =  0.44f;   // status label Y, top row
-            const float divider1Y    =  0.33f;   // horizontal divider
-            const float rowBotBtn    =  0.20f;   // button Y, bottom row (3 buttons)
-            const float rowBotStatus =  0.06f;   // status label Y, bottom row
+            const float rowTopBtn    =  0.56f;
+            const float rowTopStatus =  0.42f;
+            const float divider1Y    =  0.32f;
+            const float rowBotBtn    =  0.19f;
+            const float rowBotStatus =  0.05f;
 
-            // Top row: 4 columns  |  Bottom row: 3 columns
-            float[] topZ = { -0.18f, -0.54f, -0.90f, -1.26f };
-            float[] botZ = { -0.28f, -0.65f, -1.02f };
+            float[] topZ = { -0.28f, -0.68f, -1.08f };
+            float[] botZ = topZ;
 
             // ── Horizontal divider ────────────────────────────────────────────────────
             {
                 var hLine = GameObject.CreatePrimitive(PrimitiveType.Cube);
                 hLine.transform.SetParent(page.transform, false);
-                hLine.transform.localPosition = bp + new Vector3(0f, divider1Y, -0.65f);
-                hLine.transform.localScale    = new Vector3(0.01f, 0.01f, 1.2f);
+                hLine.transform.localPosition = bp + new Vector3(0f, divider1Y, -0.68f);
+                hLine.transform.localScale    = new Vector3(0.01f, 0.01f, 1.1f);
                 hLine.GetComponent<MeshRenderer>().material.color = TabletLabelYellow;
                 Destroy(hLine.GetComponent<Collider>());
             }
@@ -3154,11 +3058,12 @@ namespace YizziCamModV2
                 btn.AddComponent<YzGButton>();
                 var canvas = CreateStatusCanvas(page, btnTemplate,
                     new Vector3(-0.02f, yStatus, z));
+                canvas.fontSize = 18;
                 statusField = canvas;
                 canvas.text = statusText;
             }
 
-            // ── Row 1 (4 buttons) ─────────────────────────────────────────────────────
+            // ── Row 1 ─────────────────────────────────────────────────────────────────
             var uiComp = GetComponent<UI>();
             MakeGenBtn("GenWatermarkBtn", "WATER\nMARK",
                 rowTopBtn, rowTopStatus, topZ[0],
@@ -3175,24 +3080,10 @@ namespace YizziCamModV2
                 rowTopBtn, rowTopStatus, topZ[1],
                 ref GenSummonText, summonStatus);
 
-            MakeGenBtn("GenRawRotBtn", "RAW\nROTAT.",
+            MakeGenBtn("GenHideCamBtn", "HIDE\nCAM",
                 rowTopBtn, rowTopStatus, topZ[2],
-                ref GenRawRotText,
-                fpvRawRotation ? "RAW:ON" : "RAW:OFF");
-
-            // THEMES — 4th button on row 1
-            {
-                var themesBtn = Instantiate(btnTemplate, page.transform);
-                themesBtn.name = "ThemesBtn";
-                themesBtn.transform.localPosition = bp + new Vector3(0f, rowTopBtn, topZ[3]);
-                AddButtonLabel(themesBtn, "THEMES");
-                Buttons.Add(themesBtn);
-                themesBtn.AddComponent<YzGButton>();
-
-                var themStatusCanvas = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, rowTopStatus, topZ[3]));
-                ThemStatusText = themStatusCanvas;
-                themStatusCanvas.text = _activeTheme == "bevel" ? "THEME:BVL" : "THEME:DEF";
-            }
+                ref GenHideCamText,
+                hideCameraModelFromFeed ? "CAM:HIDDEN" : "CAM:SHOWN");
 
             // ── Row 2 ─────────────────────────────────────────────────────────────────
             MakeGenBtn("GenCamDisBtn", "CAM\nDIS.",
@@ -3214,6 +3105,7 @@ namespace YizziCamModV2
                 Buttons.Add(profBtn);
                 profBtn.AddComponent<YzGButton>();
                 var canvas = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, rowBotStatus, botZ[2]));
+                canvas.fontSize = 18;
                 canvas.text = "SLOT: NONE";
                 GenProfileText = canvas;
             }
@@ -3286,8 +3178,8 @@ namespace YizziCamModV2
         {
             var bp = btnTemplate.transform.localPosition;
 
-            string[] labels = { "DEFAULT", "BEVEL" };
-            string[] names  = { "ThemDefaultBtn", "ThemBevelBtn" };
+            string[] labels = { "DEFAULT", "BEVEL", "GREEN" };
+            string[] names  = { "ThemDefaultBtn", "ThemBevelBtn", "ThemGreenBtn" };
             for (int i = 0; i < labels.Length; i++)
             {
                 var btn = Instantiate(btnTemplate, page.transform);
@@ -3320,7 +3212,8 @@ namespace YizziCamModV2
             txt.fontSize  = 18;
             txt.alignment = TextAnchor.MiddleCenter;
             txt.color     = TabletLabelYellow;
-            txt.text      = _activeTheme == "bevel" ? "ACTIVE: BEVEL" : "ACTIVE: DEFAULT";
+            txt.text      = _activeTheme == "green" ? "ACTIVE: GREEN"
+                          : _activeTheme == "bevel" ? "ACTIVE: BEVEL" : "ACTIVE: DEFAULT";
             // Store a reference so we can update it when the theme changes
             _themeActiveLabel = txt;
         }
@@ -3463,191 +3356,79 @@ namespace YizziCamModV2
         void PopulateCameraClipPage(GameObject page, GameObject btnTemplate)
         {
             // ─────────────────────────────────────────────────────────────────────────
-            // Tablet bounds (relative to bp):
-            //   Horizontal: Z=0 (back button, left edge) … Z=-1.38 (unpin button, right edge)
-            //   Vertical:   Y=0.03 (back/unpin row, bottom) … Y=0.78 (title, top)
+            // Equal grid, buttons at 70 % size (≈0.15 × 0.15). Columns 0.275 apart,
+            // rows 0.17 apart, so nothing touches. Toggles show their state as the 3rd
+            // line of their own label (no free-floating status text to overlap).
             //
-            // Layout — everything stays within Y=0.06 … Y=0.58
-            //
-            //  LEFT HALF (clip-lag controls)      RIGHT HALF (FP offset steppers)
-            //  Y=0.55  [ON/OFF]  CLIP:OFF         FP Z: [-] [Z:0.00] [+]
-            //  Y=0.42  [-] [0.50] [+]             FP Y: [-] [Y:0.00] [+]
-            //  ── divider ─────────────────────────────────────── (Y=0.31)
-            //  Y=0.19  [HIDE HEAD]  [ROLL LOCK]  [HIDE COSM]        (full width)
-            //  Y=0.07  HEAD:OFF     ROLL:OFF     COSM:OFF            (full width)
-            //
-            //  MINI SCREEN — true bottom-right corner beside unpin button area
-            //  centre (Y=0.13, Z=-1.28), scale (0.20, 0.11) → right edge Z≈-1.38
+            //  Y=0.64  [RIG CLIP] [RAW ROT] [ROLL LOCK] [HIDE HEAD] [HIDE COSM] [HIDE FACE C]
+            //  Y=0.45                 ┌ first-person preview ┐
+            //  Y=0.26        [-] TRAIL [+]      [-] MIN SPD [+]
+            //  Y=0.09  BACK  [-] FWD   [+]      [-]   UP    [+]   UNPIN
             // ─────────────────────────────────────────────────────────────────────────
             var bp = btnTemplate.transform.localPosition;
+            const float btnScale = 0.7f;
+            float[] col = { -0.14f, -0.36f, -0.58f, -0.80f, -1.02f, -1.24f };
+            const float r1 = 0.64f, r2 = 0.26f, r3 = 0.09f;
+            const float leftMinus = -0.30f, leftPlus = -0.64f, rightMinus = -0.84f, rightPlus = -1.18f;
 
-            // ── Shared helper ─────────────────────────────────────────────────────────
-            Text MakeCamStatus(string goName, float y, float z, string txt, ref Text field)
+            GameObject MakeBtn(string name, string label, float y, float z)
             {
-                var cvs = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, y, z));
-                field = cvs;
-                cvs.text = txt;
-                return cvs;
+                var btn = Instantiate(btnTemplate, page.transform);
+                btn.name = name;
+                btn.transform.localPosition = bp + new Vector3(0f, y, z);
+                btn.transform.localScale    = btnTemplate.transform.localScale * btnScale;
+                AddButtonLabel(btn, label);
+                Buttons.Add(btn);
+                btn.AddComponent<YzGButton>();
+                return btn;
             }
 
-            // Spread constants (all shifted ~0.06 right vs. previous layout):
-            // Left half:  clip toggle + stepper  Z=-0.24 … -0.68
-            // Right half: FP steppers             Z=-0.88 … -1.32
-            // Row 3/4 (full width):               Z=-0.26, -0.78, -1.30
-            // Divider midpoint: Z=-0.78
-
-            // ── Row 1 LEFT (Y=0.58): Clip-lag toggle + status ────────────────────────
-            var toggleBtn = Instantiate(btnTemplate, page.transform);
-            toggleBtn.name = "CCToggleBtn";
-            toggleBtn.transform.localPosition = bp + new Vector3(0f, 0.58f, -0.24f);
-            AddButtonLabel(toggleBtn, fpvClipping ? "ON" : "OFF");
-            Buttons.Add(toggleBtn);
-            toggleBtn.AddComponent<YzGButton>();
-
-            var clipStatusField = ClipLagStatusText;
-            MakeCamStatus("ClipStatusCanvas", 0.58f, -0.52f,
-                fpvClipping ? "CLIP:ON" : "CLIP:OFF", ref clipStatusField);
-            ClipLagStatusText = clipStatusField;
-
-            // ── Row 2 LEFT (Y=0.45): Clip trail amount stepper ─────────────────────
-            var ctMinus = Instantiate(btnTemplate, page.transform);
-            ctMinus.name = "CTMinusBtn";
-            ctMinus.transform.localPosition = bp + new Vector3(0f, 0.45f, -0.24f);
-            AddButtonLabel(ctMinus, "-");
-            var ctML = ctMinus.GetComponentInChildren<Text>(true);
-            if (ctML != null) { ctML.fontSize = 50; ctML.resizeTextForBestFit = false; }
-            Buttons.Add(ctMinus); ctMinus.AddComponent<YzGButton>();
-
-            var ctPlus = Instantiate(btnTemplate, page.transform);
-            ctPlus.name = "CTPlusBtn";
-            ctPlus.transform.localPosition = bp + new Vector3(0f, 0.45f, -0.68f);
-            AddButtonLabel(ctPlus, "+");
-            var ctPL = ctPlus.GetComponentInChildren<Text>(true);
-            if (ctPL != null) { ctPL.fontSize = 50; ctPL.resizeTextForBestFit = false; }
-            Buttons.Add(ctPlus); ctPlus.AddComponent<YzGButton>();
-
-            var ctValField = ClipTrailValueText;
-            MakeCamStatus("ClipTrailCanvas", 0.45f, -0.46f,
-                clipTrailAmount.ToString("F1"), ref ctValField);
-            ClipTrailValueText = ctValField;
-
-            // ── Row 1 RIGHT (Y=0.58): FP Z stepper ───────────────────────────────────
-            var fpzMinus = Instantiate(btnTemplate, page.transform);
-            fpzMinus.name = "GenFpZMinusBtn";
-            fpzMinus.transform.localPosition = bp + new Vector3(0f, 0.58f, -0.96f);
-            AddButtonLabel(fpzMinus, "-");
-            var fpzML = fpzMinus.GetComponentInChildren<Text>(true);
-            if (fpzML != null) { fpzML.fontSize = 50; fpzML.resizeTextForBestFit = false; }
-            Buttons.Add(fpzMinus); fpzMinus.AddComponent<YzGButton>();
-
-            GenFpZValueText = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, 0.58f, -1.16f));
-            GenFpZValueText.transform.parent.GetComponent<RectTransform>().sizeDelta = new Vector2(110f, 40f);
-            GenFpZValueText.text = $"Z:{fpvOffsetZ:F2}";
-
-            var fpzPlus = Instantiate(btnTemplate, page.transform);
-            fpzPlus.name = "GenFpZPlusBtn";
-            fpzPlus.transform.localPosition = bp + new Vector3(0f, 0.58f, -1.36f);
-            AddButtonLabel(fpzPlus, "+");
-            var fpzPL = fpzPlus.GetComponentInChildren<Text>(true);
-            if (fpzPL != null) { fpzPL.fontSize = 50; fpzPL.resizeTextForBestFit = false; }
-            Buttons.Add(fpzPlus); fpzPlus.AddComponent<YzGButton>();
-
-            // ── Row 2 RIGHT (Y=0.45): FP Y stepper ───────────────────────────────────
-            var fpyMinus = Instantiate(btnTemplate, page.transform);
-            fpyMinus.name = "GenFpYMinusBtn";
-            fpyMinus.transform.localPosition = bp + new Vector3(0f, 0.45f, -0.96f);
-            AddButtonLabel(fpyMinus, "-");
-            var fpyML = fpyMinus.GetComponentInChildren<Text>(true);
-            if (fpyML != null) { fpyML.fontSize = 50; fpyML.resizeTextForBestFit = false; }
-            Buttons.Add(fpyMinus); fpyMinus.AddComponent<YzGButton>();
-
-            GenFpYValueText = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, 0.45f, -1.16f));
-            GenFpYValueText.transform.parent.GetComponent<RectTransform>().sizeDelta = new Vector2(110f, 40f);
-            GenFpYValueText.text = $"Y:{fpvOffsetY:F2}";
-
-            var fpyPlus = Instantiate(btnTemplate, page.transform);
-            fpyPlus.name = "GenFpYPlusBtn";
-            fpyPlus.transform.localPosition = bp + new Vector3(0f, 0.45f, -1.36f);
-            AddButtonLabel(fpyPlus, "+");
-            var fpyPL = fpyPlus.GetComponentInChildren<Text>(true);
-            if (fpyPL != null) { fpyPL.fontSize = 50; fpyPL.resizeTextForBestFit = false; }
-            Buttons.Add(fpyPlus); fpyPlus.AddComponent<YzGButton>();
-
-            // thin vertical divider between the two halves
-            var vDiv = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            vDiv.transform.SetParent(page.transform, false);
-            vDiv.transform.localPosition = bp + new Vector3(0f, 0.515f, -0.82f);
-            vDiv.transform.localScale = new Vector3(0.01f, 0.18f, 0.01f);
-            vDiv.GetComponent<MeshRenderer>().material.color = TabletLabelYellow;
-            Destroy(vDiv.GetComponent<Collider>());
-
-            // ── Horizontal divider (Y=0.20) — full width ─────────────────────────────
-            var div1 = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            div1.transform.SetParent(page.transform, false);
-            div1.transform.localPosition = bp + new Vector3(0f, 0.20f, -0.78f);
-            div1.transform.localScale = new Vector3(0.01f, 0.01f, 1.38f);
-            div1.GetComponent<MeshRenderer>().material.color = TabletLabelYellow;
-            Destroy(div1.GetComponent<Collider>());
-
-            // ── Row 5 (Y=0.08): HIDE HEAD | ROLL LOCK | HIDE COSM — left 2/3 only ─────
-            var hhBtn = Instantiate(btnTemplate, page.transform);
-            hhBtn.name = "CamHideHeadBtn";
-            hhBtn.transform.localPosition = bp + new Vector3(0f, 0.08f, -0.22f);
-            AddButtonLabel(hhBtn, "HIDE\nHEAD");
-            Buttons.Add(hhBtn);
-            hhBtn.AddComponent<YzGButton>();
-
-            var rlBtn = Instantiate(btnTemplate, page.transform);
-            rlBtn.name = "GenRollLockBtn";
-            rlBtn.transform.localPosition = bp + new Vector3(0f, 0.08f, -0.57f);
-            AddButtonLabel(rlBtn, "ROLL\nLOCK");
-            Buttons.Add(rlBtn);
-            rlBtn.AddComponent<YzGButton>();
-
-            var hfBtn = Instantiate(btnTemplate, page.transform);
-            hfBtn.name = "CamHideFaceCosBtn";
-            hfBtn.transform.localPosition = bp + new Vector3(0f, 0.08f, -0.92f);
-            AddButtonLabel(hfBtn, "HIDE\nCOSM");
-            Buttons.Add(hfBtn);
-            hfBtn.AddComponent<YzGButton>();
-
-            MakeCamStatus("HideHeadStatusCanvas", -0.08f, -0.22f,
-                fpvHideHead ? "HEAD:ON" : "HEAD:OFF", ref CamHideHeadText);
-            Text rollLockStatusRef = null;
-            MakeCamStatus("RollLockStatusCanvas", -0.08f, -0.57f,
-                fpvRollLock ? "ROLL:ON" : "ROLL:OFF", ref rollLockStatusRef);
-            GenRollLockText = rollLockStatusRef;
-            MakeCamStatus("HideFaceStatusCanvas", -0.08f, -0.92f,
-                fpvHideFaceCosmetics ? "COSM:ON" : "COSM:OFF", ref CamHideFaceCosText);
-
-            // ── Mini camera preview — right third, level with row 3/4 ─────────────────
-            // scale.x=0.32 → spans Z=-1.06 to Z=-1.38; scale.y=0.22 → spans Y=0.02 to Y=0.24
-            try
+            Text MakeToggle(string name, float z)
             {
-                Material feedMat = (ScreenMats != null && ScreenMats.Count > 0)
-                    ? ScreenMats[0]
-                    : (TabletCamera != null && TabletCamera.targetTexture != null
-                        ? new Material(Shader.Find("Unlit/Texture")) { mainTexture = TabletCamera.targetTexture }
-                        : null);
-
-                if (feedMat != null)
+                var btn = MakeBtn(name, "", r1, z);
+                var lbl = btn.GetComponentInChildren<Text>(true);
+                if (lbl != null)
                 {
-                    var mini = GameObject.CreatePrimitive(PrimitiveType.Quad);
-                    mini.name = "MiniCamPreview";
-                    mini.transform.SetParent(page.transform, false);
-                    mini.transform.localPosition = bp + new Vector3(0f, 0.17f, -1.25f);
-                    mini.transform.localRotation = Quaternion.Euler(0f, 90f, 0f);
-                    mini.transform.localScale = new Vector3(0.32f, 0.22f, 0.002f);
-                    mini.GetComponent<MeshRenderer>().material = feedMat;
-                    Destroy(mini.GetComponent<Collider>());
-                    // Apply a beveled frame so the monitor has rounded low-poly edges.
-                    // The quad is ±0.5 in XY; bevel 8 % of the shorter half (Y=0.5).
-                    var miniMf = mini.GetComponent<MeshFilter>();
-                    if (miniMf != null)
-                        miniMf.sharedMesh = BuildChamferBox(0.5f, 0.5f, 0.04f, 0.06f);
+                    lbl.resizeTextForBestFit = true;
+                    lbl.resizeTextMinSize    = 8;
+                    lbl.resizeTextMaxSize    = TabletWorldButtonFontSize;
                 }
+                return lbl;
             }
-            catch { /* silently skip if render texture isn't ready */ }
+
+            Text MakeStepper(string minusName, string plusName, float y, float zMinus, float zPlus)
+            {
+                foreach (var (n, s, z) in new[] { (minusName, "-", zMinus), (plusName, "+", zPlus) })
+                {
+                    var b = MakeBtn(n, s, y, z);
+                    var l = b.GetComponentInChildren<Text>(true);
+                    if (l != null) { l.fontSize = 50; l.resizeTextForBestFit = false; }
+                }
+                var value = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, y, (zMinus + zPlus) * 0.5f));
+                value.transform.parent.GetComponent<RectTransform>().sizeDelta = new Vector2(60f, 60f);
+                value.fontSize    = 16;
+                value.lineSpacing = 0.9f;
+                return value;
+            }
+
+            // ── Row 1: toggles ────────────────────────────────────────────────────────
+            ClipLagStatusText  = MakeToggle("CCToggleBtn",       col[0]);
+            GenRawRotText      = MakeToggle("GenRawRotBtn",      col[1]);
+            GenRollLockText    = MakeToggle("GenRollLockBtn",    col[2]);
+            CamHideHeadText    = MakeToggle("CamHideHeadBtn",    col[3]);
+            CamHideFaceCosText = MakeToggle("CamHideFaceCosBtn", col[4]);
+            CamHideFaceOnlyText = MakeToggle("CamHideFaceOnlyBtn", col[5]);
+
+            // ── Steppers: clipping pair, then lens-offset pair (left columns clear BACK at Z 0) ──
+            ClipTrailValueText = MakeStepper("CTMinusBtn",     "CTPlusBtn",     r2, leftMinus,  leftPlus);
+            _clipSpeedText     = MakeStepper("CSMinusBtn",     "CSPlusBtn",     r2, rightMinus, rightPlus);
+            GenFpZValueText    = MakeStepper("GenFpZMinusBtn", "GenFpZPlusBtn", r3, leftMinus,  leftPlus);
+            GenFpYValueText    = MakeStepper("GenFpYMinusBtn", "GenFpYPlusBtn", r3, rightMinus, rightPlus);
+
+            // ── Live first-person preview between the toggles and the steppers ────────
+            CreateSettingsPreview(page, bp + new Vector3(0f, 0.45f, -0.69f), 0.40f, 0.20f);
+
+            SyncCameraPageTexts();
         }
 
         // ─── External Media Control (Spotify / YouTube / any Windows media player) ──
@@ -3655,30 +3436,43 @@ namespace YizziCamModV2
         // Fallback: YizziNowPlaying.exe deployed next to the mod DLL.
         // Both return JSON: {"Title":"…","Artist":"…","ElapsedTime":s,"EndTime":s,"Status":"Playing|Paused"}
 
-        // Path to our bundled helper, deployed to <plugins>\YizziNowPlaying\ by the build.
-        static string YizziNowPlayingExePath =>
-            Path.Combine(
-                Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location) ?? "",
-                "YizziNowPlaying", "YizziNowPlaying.exe");
+        // Path to our bundled helper, deployed to <plugins>\YizziCamModReimagend\YizziNowPlaying\ by the build.
+        static string YizziNowPlayingExePath => ModPaths.File("YizziNowPlaying", "YizziNowPlaying.exe");
 
         // Locate the .NET 8 root so the framework-dependent helper exe can find its runtime.
         static string FindDotnetRoot()
         {
-            // 1. Already set in environment (e.g. official installer puts it in PATH)
+            // %USERPROFILE%\.dotnet often exists only for global tools (no runtime inside);
+            // pointing DOTNET_ROOT there makes the helper fail to start, so require a runtime.
+            static bool HasRuntime(string root) =>
+                !string.IsNullOrEmpty(root) &&
+                Directory.Exists(Path.Combine(root, "shared", "Microsoft.NETCore.App"));
+
             string env = System.Environment.GetEnvironmentVariable("DOTNET_ROOT") ?? "";
-            if (!string.IsNullOrEmpty(env) && Directory.Exists(env)) return env;
-            // 2. Per-user install location used by dotnet-install.ps1
-            string perUser = Path.Combine(
-                System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), ".dotnet");
-            if (Directory.Exists(perUser)) return perUser;
-            // 3. System-wide install
+            if (HasRuntime(env)) return env;
             foreach (string candidate in new[]
             {
                 @"C:\Program Files\dotnet",
+                Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), ".dotnet"),
                 @"C:\Program Files (x86)\dotnet"
             })
-                if (Directory.Exists(candidate)) return candidate;
+                if (HasRuntime(candidate)) return candidate;
             return "";
+        }
+
+        static string JsonString(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+            if (!m.Success) return null;
+            try { return Regex.Unescape(m.Groups[1].Value); }
+            catch { return m.Groups[1].Value; }
+        }
+
+        static double JsonNumber(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(-?[0-9.]+)");
+            return m.Success && double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double v) ? v : 0;
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll",
@@ -3748,21 +3542,17 @@ namespace YizziCamModV2
                         {
                             string json = proc.StandardOutput.ReadToEnd();
                             proc.WaitForExit(5000);
-                            var title   = Regex.Match(json, "\"Title\":\"([^\"]+)\"");
-                            var artist  = Regex.Match(json, "\"Artist\":\"([^\"]+)\"");
-                            var endM    = Regex.Match(json, "\"EndTime\":([0-9.]+)");
-                            var elM     = Regex.Match(json, "\"ElapsedTime\":([0-9.]+)");
-                            var statusM = Regex.Match(json, "\"Status\":\"([^\"]+)\"");
-                            if (title.Success)
+                            // QuickSong -all may return an array; use its first entry.
+                            string title  = JsonString(json, "Title");
+                            string artist = JsonString(json, "Artist");
+                            string status = JsonString(json, "Status");
+                            if (!string.IsNullOrWhiteSpace(title))
                             {
-                                songLine   = "♪  " + title.Groups[1].Value;
-                                artistLine = artist.Success ? artist.Groups[1].Value : "";
-                                endTime    = endM.Success ? double.Parse(endM.Groups[1].Value,
-                                    System.Globalization.CultureInfo.InvariantCulture) : 0;
-                                elapsed    = elM.Success ? double.Parse(elM.Groups[1].Value,
-                                    System.Globalization.CultureInfo.InvariantCulture) : 0;
-                                paused     = !statusM.Success ||
-                                    statusM.Groups[1].Value != "Playing";
+                                songLine   = "♪  " + title.Trim();
+                                artistLine = artist?.Trim() ?? "";
+                                endTime    = JsonNumber(json, "EndTime");
+                                elapsed    = JsonNumber(json, "ElapsedTime");
+                                paused     = status != "Playing";
                             }
                             else songLine = "♪  No media playing";
                         }

@@ -6,5 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Optimize>true</Optimize>
     <AssemblyName>YizziNowPlaying</AssemblyName>
+    <RollForward>Major</RollForward>
   </PropertyGroup>
 </Project>

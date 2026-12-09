@@ -36,8 +36,8 @@ namespace YizziCamModV2.Comps
         bool _inDetail;
         int _detailActorNumber;
         readonly List<GameObject> _detailItems = new List<GameObject>();
-        Camera _detailCam;
-        RenderTexture _detailRT;
+        ReportPlayerPreview _preview;
+        Material _detailPreviewMat;
         VRRig _detailRig;
         int _detailViewIndex;
         Text _detailFpsText;
@@ -45,7 +45,6 @@ namespace YizziCamModV2.Comps
         Text _detailInfoText;
         Text _detailJoinText;
         float _nextDetailFpsUpdate;
-        bool _detailMuted;
         bool _voiceFocusActive;
 
         const float BananaLaserRange = 24f;
@@ -101,6 +100,7 @@ namespace YizziCamModV2.Comps
         {
             _container = container;
             _btnTemplate = btnTemplate;
+            RestoreZeroVolumeVoices();
         }
 
         void LateUpdate()
@@ -109,12 +109,12 @@ namespace YizziCamModV2.Comps
 
             UpdateBananaPointerWhileReporting();
 
-            EnforceMutes();
+            EnforceVoiceFocus();
 
             if (_inDetail)
             {
-                RenderDetailPreview();
                 UpdateDetailInfo();
+                if (_inDetail) RenderDetailPreview();
                 return;
             }
 
@@ -142,7 +142,7 @@ namespace YizziCamModV2.Comps
             _nextSpeakerCheck = Time.time + SpeakerCheckInterval;
 
             if (_cachedLines == null)
-                _cachedLines = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+                _cachedLines = SharedScoreboardLines();
 
             foreach (var entry in _speakerEntries)
             {
@@ -170,6 +170,98 @@ namespace YizziCamModV2.Comps
             s = Shader.Find("Unlit/Color");
             if (s != null) return s;
             return Shader.Find("Sprites/Default");
+        }
+
+        // ── Lit banana materials ────────────────────────────────────────────────
+        // The banana-shaped grab handles on the camera tablet get their shading from
+        // a lit material; the gun copies that material (recoloured) so it is lit the
+        // same way instead of rendering as a flat unlit silhouette.
+
+        static Material FindTabletHandleMaterial(CameraController cc)
+        {
+            var candidates = new List<MeshRenderer>();
+            if (cc != null && cc.meshRenderers != null)
+            {
+                if (cc.meshRenderers.Count > 1) candidates.Add(cc.meshRenderers[1]);
+                if (cc.meshRenderers.Count > 2) candidates.Add(cc.meshRenderers[2]);
+            }
+            foreach (var path in new[] { "CameraTablet(Clone)/Handle", "CameraTablet(Clone)/Handle2" })
+            {
+                var go = GameObject.Find(path);
+                if (go != null) candidates.Add(go.GetComponent<MeshRenderer>());
+            }
+
+            foreach (var mr in candidates)
+            {
+                if (mr == null) continue;
+                var m = mr.sharedMaterial;
+                if (m != null && m.shader != null && m.shader.isSupported && !ShaderLooksUnlit(m.shader))
+                    return m;
+            }
+            return null;
+        }
+
+        static bool ShaderLooksUnlit(Shader s)
+        {
+            string n = s != null ? s.name ?? "" : "";
+            return n.IndexOf("Unlit", System.StringComparison.OrdinalIgnoreCase) >= 0
+                || n.StartsWith("Sprites/", System.StringComparison.Ordinal)
+                || n.StartsWith("UI/", System.StringComparison.Ordinal)
+                || n.StartsWith("Hidden/", System.StringComparison.Ordinal);
+        }
+
+        static Shader BananaLitShaderFallback()
+        {
+            foreach (var name in new[]
+                     {
+                         "Universal Render Pipeline/Lit",
+                         "Universal Render Pipeline/Simple Lit",
+                         "Universal Render Pipeline/Complex Lit",
+                         "Standard"
+                     })
+            {
+                var s = Shader.Find(name);
+                if (s != null && s.isSupported) return s;
+            }
+            return null;
+        }
+
+        static void SetMaterialColor(Material m, Color c)
+        {
+            if (m == null) return;
+            if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", c);
+            if (m.HasProperty("_Color"))     m.SetColor("_Color", c);
+        }
+
+        static Material CreateBananaLitMaterial(CameraController cc, Color color, string name)
+        {
+            Material m = null;
+            var handle = FindTabletHandleMaterial(cc);
+            if (handle != null)
+            {
+                m = new Material(handle);
+                // The gun/banana meshes have no UVs, so any texture would collapse to a
+                // single texel; the handle's shading comes from its lit shader.
+                if (m.HasProperty("_BaseMap")) m.SetTexture("_BaseMap", null);
+                if (m.HasProperty("_MainTex")) m.SetTexture("_MainTex", null);
+            }
+            else
+            {
+                var lit = BananaLitShaderFallback();
+                if (lit != null)
+                {
+                    m = new Material(lit);
+                    if (m.HasProperty("_Smoothness")) m.SetFloat("_Smoothness", 0.35f);
+                    if (m.HasProperty("_Glossiness")) m.SetFloat("_Glossiness", 0.35f);
+                    if (m.HasProperty("_Metallic"))   m.SetFloat("_Metallic", 0f);
+                }
+            }
+            if (m == null)
+                m = new Material(BananaPointerShaderFallback());
+
+            m.name = name;
+            SetMaterialColor(m, color);
+            return m;
         }
 
         void CleanupBananaGripVisual()
@@ -248,17 +340,12 @@ namespace YizziCamModV2.Comps
 
                 int vCount = (int)triCount * 3;
                 var verts = new Vector3[vCount];
-                var norms = new Vector3[vCount];
                 var tris  = new int[vCount];
 
                 int offset = 84;
                 for (uint t = 0; t < triCount; t++)
                 {
-                    float nx = System.BitConverter.ToSingle(data, offset);
-                    float ny = System.BitConverter.ToSingle(data, offset + 4);
-                    float nz = System.BitConverter.ToSingle(data, offset + 8);
-                    var normal = new Vector3(nx, ny, nz);
-                    offset += 12;
+                    offset += 12; // facet normal — recomputed from the geometry below
 
                     int baseIdx = (int)t * 3;
                     for (int v = 0; v < 3; v++)
@@ -267,12 +354,29 @@ namespace YizziCamModV2.Comps
                         float vy = System.BitConverter.ToSingle(data, offset + 4);
                         float vz = System.BitConverter.ToSingle(data, offset + 8);
                         verts[baseIdx + v] = new Vector3(vx, vy, vz);
-                        norms[baseIdx + v] = normal;
                         tris[baseIdx + v]  = baseIdx + v;
                         offset += 12;
                     }
                     offset += 2; // attribute byte count
                 }
+
+                // With a lit material the winding and normals matter: make the
+                // triangles wind outward (positive signed volume) so Unity's back-face
+                // culling keeps the outside, then derive normals from that winding.
+                double signedVolume = 0;
+                for (int i = 0; i < vCount; i += 3)
+                    signedVolume += Vector3.Dot(verts[i], Vector3.Cross(verts[i + 1], verts[i + 2]));
+                if (signedVolume < 0)
+                {
+                    for (int i = 0; i < vCount; i += 3)
+                    {
+                        int tmp = tris[i + 1];
+                        tris[i + 1] = tris[i + 2];
+                        tris[i + 2] = tmp;
+                    }
+                }
+
+                var norms = BuildCreaseNormals(verts, tris, GunCreaseAngle);
 
                 var mesh = new Mesh { name = "YizziGun" };
                 if (vCount > 65535)
@@ -289,6 +393,59 @@ namespace YizziCamModV2.Comps
                     .LogWarning("Gun mesh load failed: " + ex.Message);
                 return null;
             }
+        }
+
+        const float GunCreaseAngle = 40f;
+
+        /// <summary>
+        /// Per-corner normals for an unwelded triangle soup: corners that share a
+        /// position are smoothed together when their faces are within
+        /// <paramref name="creaseDeg"/> of each other, so curved surfaces shade smoothly
+        /// while hard edges stay crisp. <paramref name="tris"/> must index each vertex once.
+        /// </summary>
+        static Vector3[] BuildCreaseNormals(Vector3[] verts, int[] tris, float creaseDeg)
+        {
+            int n = verts.Length;
+            var faceN = new Vector3[n];   // area-weighted face normal per corner
+            var faceU = new Vector3[n];   // unit face normal per corner
+            for (int i = 0; i + 2 < tris.Length; i += 3)
+            {
+                int a = tris[i], b = tris[i + 1], c = tris[i + 2];
+                Vector3 fn = Vector3.Cross(verts[b] - verts[a], verts[c] - verts[a]);
+                Vector3 fu = fn.sqrMagnitude > 1e-20f ? fn.normalized : Vector3.zero;
+                faceN[a] = faceN[b] = faceN[c] = fn;
+                faceU[a] = faceU[b] = faceU[c] = fu;
+            }
+
+            var groups = new Dictionary<Vector3Int, List<int>>(n / 3);
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 v = verts[i] * 100000f;
+                var key = new Vector3Int(Mathf.RoundToInt(v.x), Mathf.RoundToInt(v.y), Mathf.RoundToInt(v.z));
+                if (!groups.TryGetValue(key, out var list))
+                    groups[key] = list = new List<int>(6);
+                list.Add(i);
+            }
+
+            float cosCrease = Mathf.Cos(creaseDeg * Mathf.Deg2Rad);
+            var normals = new Vector3[n];
+            foreach (var list in groups.Values)
+            {
+                for (int x = 0; x < list.Count; x++)
+                {
+                    int i = list[x];
+                    Vector3 sum = Vector3.zero;
+                    for (int y = 0; y < list.Count; y++)
+                    {
+                        int j = list[y];
+                        if (Vector3.Dot(faceU[i], faceU[j]) >= cosCrease)
+                            sum += faceN[j];
+                    }
+                    normals[i] = sum.sqrMagnitude > 1e-20f ? sum.normalized
+                               : (faceU[i] != Vector3.zero ? faceU[i] : Vector3.up);
+                }
+            }
+            return normals;
         }
 
         void EnsureBananaGripVisual(CameraController cc)
@@ -315,9 +472,10 @@ namespace YizziCamModV2.Comps
                 var mf = gunGO.AddComponent<MeshFilter>();
                 mf.sharedMesh = gun;
 
-                _gunMat = new Material(sh) { color = new Color(1f, 0.88f, 0.12f) };
+                _gunMat = CreateBananaLitMaterial(cc, new Color(1f, 0.88f, 0.12f), "YizziGunLit");
                 var mr = gunGO.AddComponent<MeshRenderer>();
                 mr.sharedMaterial = _gunMat;
+                mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
 
                 // Aim pivot at the muzzle (+X end of source mesh → +Z after rotation)
                 float muzzleZ = GunSrcHalfX * GunScale;   // ≈ 0.110 m
@@ -329,8 +487,8 @@ namespace YizziCamModV2.Comps
             else
             {
                 // ── Fallback banana shape (gun model not found) ───────────────
-                _bananaDotBrownMat  = new Material(sh) { color = new Color(0.45f, 0.26f, 0.09f) };
-                _bananaMidYellowMat = new Material(sh) { color = new Color(1f, 0.94f, 0.18f) };
+                _bananaDotBrownMat  = CreateBananaLitMaterial(cc, new Color(0.45f, 0.26f, 0.09f), "YizziBananaTipLit");
+                _bananaMidYellowMat = CreateBananaLitMaterial(cc, new Color(1f, 0.94f, 0.18f), "YizziBananaLit");
 
                 GameObject MakeDot(string name, Vector3 lp)
                 {
@@ -381,8 +539,7 @@ namespace YizziCamModV2.Comps
             foreach (var pl in PhotonNetwork.PlayerList)
             {
                 if (pl == null || pl.ActorNumber != actorNr) continue;
-                string n = pl.NickName;
-                return string.IsNullOrEmpty(n) ? "P" + actorNr : n;
+                return NameTagManager.ResolveDisplayName(actorNr, FindRigForActor(actorNr));
             }
             return "P" + actorNr;
         }
@@ -467,7 +624,7 @@ namespace YizziCamModV2.Comps
         {
             if (_bananaSbLinesCache == null || Time.time >= _bananaSbLinesNextRefresh)
             {
-                _bananaSbLinesCache = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+                _bananaSbLinesCache = SharedScoreboardLines();
                 _bananaSbLinesNextRefresh = Time.time + BananaScoreboardLinesRefreshSec;
             }
             return _bananaSbLinesCache;
@@ -752,7 +909,7 @@ namespace YizziCamModV2.Comps
             const float squishY = 0.65f;
 
             Sprite speakerSprite = null;
-            var sbLines = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+            var sbLines = SharedScoreboardLines();
             foreach (var line in sbLines)
             {
                 if (line.speakerIcon != null && line.speakerIcon.sprite != null)
@@ -888,18 +1045,17 @@ namespace YizziCamModV2.Comps
             _inDetail = true;
             _detailActorNumber = actorNumber;
             _detailViewIndex = 0;
-            _detailMuted = false;
             RequestAccountCreationDate(actorNumber);
+            RestoreZeroVolumeVoices();
 
             foreach (var go in _items)
                 if (go != null) go.SetActive(false);
 
             var basePos = _btnTemplate.transform.localPosition;
 
-            string playerName = string.IsNullOrEmpty(targetPlayer.NickName)
-                ? "P" + actorNumber : targetPlayer.NickName;
-
             _detailRig = FindRigForActor(actorNumber);
+
+            string playerName = NameTagManager.ResolveDisplayName(actorNumber, _detailRig);
 
             // Color from scoreboard swatch (proven to work)
             Color playerColor = Color.gray;
@@ -915,11 +1071,9 @@ namespace YizziCamModV2.Comps
             // FPS via reflection
             int fps = GetRigFps(_detailRig);
 
-            // Platform detection (mod count heuristic — BepInEx mods = Steam)
+            // Platform detection (authoritative PlayFab account origination, with heuristic
+            // fallbacks; may start as a Quest guess and self-correct once PlayFab responds)
             string platform = DetectPlatform(actorNumber);
-
-            // Check if we previously muted this player
-            _detailMuted = _mutedActors.Contains(actorNumber);
 
             SetPageTitle(playerName);
 
@@ -936,7 +1090,7 @@ namespace YizziCamModV2.Comps
             MakeInfoButton("DetailColor", basePos + new Vector3(0f, 0.34f, -0.40f), colorStr);
             _detailInfoText = _detailItems[_detailItems.Count - 1].GetComponentInChildren<Text>(true);
 
-            string joinStr = FormatAccountCreation(actorNumber);
+            string joinStr = FormatJoinLabel(actorNumber);
             MakeInfoButton("DetailJoin", basePos + new Vector3(0f, 0.20f, -0.40f), joinStr);
             _detailJoinText = _detailItems[_detailItems.Count - 1].GetComponentInChildren<Text>(true);
 
@@ -949,8 +1103,10 @@ namespace YizziCamModV2.Comps
             string[] btnNames = { "RPVoiceFocus", "RPMute", "RPHateSpeech", "RPToxicity", "RPCheating" };
             string[] btnLabels = {
                 _voiceFocusActive ? "VOICE\nFOCUS:ON" : "VOICE\nFOCUS",
-                _detailMuted ? "UNMUTE" : "MUTE",
-                "HATE\nSPEECH", "TOXIC\nITY", "CHEAT\nING"
+                MuteLabel(actorNumber),
+                ReportLabel(actorNumber, GorillaPlayerLineButton.ButtonType.HateSpeech),
+                ReportLabel(actorNumber, GorillaPlayerLineButton.ButtonType.Toxicity),
+                ReportLabel(actorNumber, GorillaPlayerLineButton.ButtonType.Cheating)
             };
             for (int i = 0; i < 5; i++)
             {
@@ -966,10 +1122,6 @@ namespace YizziCamModV2.Comps
             }
         }
 
-        static readonly FieldInfo _mutedField = typeof(VRRig).GetField("muted",
-            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-
-        static readonly HashSet<int> _mutedActors = new HashSet<int>();
         static readonly HashSet<int> _focusedActors = new HashSet<int>();
         const float FocusBoost = 1.5f;
         const float FocusDim = 0.15f;
@@ -986,7 +1138,7 @@ namespace YizziCamModV2.Comps
             // Voice audio lives on "HeadSpeaker" GameObjects with GTSpeaker component,
             // parented under the VRRig hierarchy (NOT under PhotonView).
             // Map HeadSpeaker → VRRig → playerNameVisible → actor number.
-            var rigs = FindObjectsOfType<VRRig>(true);
+            var rigs = SharedRigs();
             foreach (var rig in rigs)
             {
                 if (rig.isOfflineVRRig || !rig.gameObject.activeInHierarchy) continue;
@@ -1015,15 +1167,12 @@ namespace YizziCamModV2.Comps
 
         float _nextEnforceTime;
 
-        void EnforceMutes()
+        void EnforceVoiceFocus()
         {
             if (Time.time < _nextEnforceTime) return;
             _nextEnforceTime = Time.time + 0.1f;
 
-            bool hasMutes = _mutedActors.Count > 0;
-            bool hasFocus = _focusedActors.Count > 0;
-
-            if (!hasMutes && !hasFocus)
+            if (_focusedActors.Count == 0)
             {
                 // Nothing active — restore any previously-adjusted volumes, then stop
                 if (_voiceSourceCache.Count > 0)
@@ -1039,45 +1188,181 @@ namespace YizziCamModV2.Comps
 
             foreach (var kvp in _voiceSourceCache)
             {
-                int actor = kvp.Key;
                 var src = kvp.Value;
                 if (src == null) continue;
-
-                if (_mutedActors.Contains(actor))
-                    src.volume = 0f;
-                else if (hasFocus && _focusedActors.Contains(actor))
-                    src.volume = FocusBoost;
-                else if (hasFocus)
-                    src.volume = FocusDim;
-                else
-                    src.volume = 1f;
+                src.volume = _focusedActors.Contains(kvp.Key) ? FocusBoost : FocusDim;
             }
+        }
+
+        /// <summary>
+        /// Older builds "muted" by forcing the voice AudioSource volume to 0 and never
+        /// restoring it (and rigs are pooled, so the 0 could land on someone else). The
+        /// game itself never sets a voice volume of 0 — muting goes through
+        /// RigContainer — so any silent HeadSpeaker is put back to normal volume.
+        /// </summary>
+        static void RestoreZeroVolumeVoices()
+        {
+            try
+            {
+                foreach (var rig in SharedRigs())
+                {
+                    if (rig == null || rig.isOfflineVRRig) continue;
+                    foreach (var src in rig.GetComponentsInChildren<AudioSource>(true))
+                    {
+                        if (src == null || src.gameObject.name != "HeadSpeaker") continue;
+                        if (src.volume <= 0.001f) src.volume = 1f;
+                    }
+                }
+            }
+            catch { /* rig mid-teardown */ }
+        }
+
+        // ── Game mute (identical to the scoreboard MUTE button) ────────────────────
+        // GorillaPlayerScoreboardLine.PressButton(Mute): PlayerPrefs[userId] = 0/1 +
+        // PlayerPrefs.Save() (persists across sessions), RigContainer.hasManualMute = true,
+        // RigContainer.SetMuted(MuteReason.Manual, muted) (disables the Photon speaker),
+        // and GorillaScoreboardTotalUpdater.ReportMute(player, muted).
+
+        static NetPlayer GetNetPlayer(int actorNumber)
+        {
+            try
+            {
+                var ns = NetworkSystem.Instance;
+                return ns != null ? ns.GetPlayer(actorNumber) : null;
+            }
+            catch { return null; }
+        }
+
+        static string GetPlayerUserId(int actorNumber)
+        {
+            var photon = FindPhotonPlayerByActor(actorNumber);
+            if (!string.IsNullOrEmpty(photon?.UserId)) return photon.UserId;
+            var np = GetNetPlayer(actorNumber);
+            try { return string.IsNullOrEmpty(np?.UserId) ? null : np.UserId; }
+            catch { return null; }
+        }
+
+        static RigContainer GetRigContainer(int actorNumber)
+        {
+            var rig = FindRigForActor(actorNumber);
+            return rig != null ? rig.GetComponent<RigContainer>() : null;
+        }
+
+        /// <summary>Every scoreboard line (active or sleeping) currently bound to this actor.</summary>
+        static List<GorillaPlayerScoreboardLine> ScoreboardLinesForActor(int actorNumber)
+        {
+            var result = new List<GorillaPlayerScoreboardLine>();
+            void Consider(GorillaPlayerScoreboardLine line)
+            {
+                if (line == null || result.Contains(line)) return;
+                int lineActor = line.linePlayer != null ? line.linePlayer.ActorNumber : line.playerActorNumber;
+                if (lineActor == actorNumber) result.Add(line);
+            }
+            try
+            {
+                foreach (var line in GorillaScoreboardTotalUpdater.allScoreboardLines) Consider(line);
+            }
+            catch { }
+            foreach (var line in SharedScoreboardLines()) Consider(line);
+            return result;
+        }
+
+        /// <returns>True when the game has this player manually muted; <paramref name="autoMuted"/>
+        /// reports the game's automatic (PlayFab "ShouldUserAutomutePlayer") mute.</returns>
+        static bool IsGameMuted(int actorNumber, out bool autoMuted)
+        {
+            autoMuted = false;
+            string uid = GetPlayerUserId(actorNumber);
+            var rc = GetRigContainer(actorNumber);
+
+            bool manual;
+            if (!string.IsNullOrEmpty(uid) && PlayerPrefs.HasKey(uid))
+                manual = PlayerPrefs.GetInt(uid, 0) != 0;
+            else
+                manual = rc != null && rc.IsMutedFor(RigContainer.MuteReason.Manual);
+
+            if (!manual && rc != null)
+            {
+                try { autoMuted = rc.GetIsPlayerAutoMuted(); } catch { }
+            }
+            return manual;
+        }
+
+        static string MuteLabel(int actorNumber)
+        {
+            bool manual = IsGameMuted(actorNumber, out bool auto);
+            if (manual) return "UNMUTE";
+            return auto ? "UNMUTE\n(AUTO)" : "MUTE";
+        }
+
+        /// <summary>Applies the game's own manual mute/unmute for a player.</summary>
+        static bool SetGameMute(int actorNumber, bool mute)
+        {
+            string uid = GetPlayerUserId(actorNumber);
+            if (string.IsNullOrEmpty(uid)) return false;
+            int value = mute ? 1 : 0;
+
+            bool handledByLine = false;
+            foreach (var line in ScoreboardLinesForActor(actorNumber))
+            {
+                try
+                {
+                    if (!handledByLine && line.linePlayer != null && line.linePlayer.InRoom && line.playerVRRig != null)
+                    {
+                        if (line.muteButton != null) line.muteButton.isOn = mute;
+                        line.PressButton(mute, GorillaPlayerLineButton.ButtonType.Mute);
+                        handledByLine = true;
+                    }
+                    else if (line.muteButton != null)
+                    {
+                        line.muteButton.isOn = mute;
+                        line.muteButton.isAutoOn = false;
+                        line.muteButton.UpdateColor();
+                    }
+                }
+                catch (System.Exception ex)
+                {
+                    BepInEx.Logging.Logger.CreateLogSource("YizziCam")
+                        .LogWarning("Scoreboard mute sync failed: " + ex.Message);
+                }
+            }
+
+            // Make sure the mute is persisted and applied even when no scoreboard line is
+            // loaded (or the line had no rig container bound yet). All idempotent.
+            if (!handledByLine || PlayerPrefs.GetInt(uid, -1) != value)
+            {
+                PlayerPrefs.SetInt(uid, value);
+                PlayerPrefs.Save();
+            }
+            var rc = GetRigContainer(actorNumber);
+            if (rc != null)
+            {
+                rc.hasManualMute = true;
+                rc.SetMuted(RigContainer.MuteReason.Manual, mute);
+            }
+            if (!handledByLine)
+            {
+                var np = GetNetPlayer(actorNumber);
+                if (np != null)
+                {
+                    try { GorillaScoreboardTotalUpdater.ReportMute(np, value); } catch { }
+                }
+            }
+            return true;
         }
 
         public void ToggleMute()
         {
-            _detailMuted = !_detailMuted;
-            if (_detailMuted)
-            {
-                _mutedActors.Add(_detailActorNumber);
-            }
-            else
-            {
-                _mutedActors.Remove(_detailActorNumber);
-                // Restore volume immediately so it doesn't stay at 0
-                if (_voiceSourceCache.TryGetValue(_detailActorNumber, out var src) && src != null)
-                    src.volume = _focusedActors.Contains(_detailActorNumber) ? FocusBoost
-                               : _focusedActors.Count > 0 ? FocusDim : 1f;
-            }
+            if (!_inDetail || _detailActorNumber <= 0) return;
+            int actor = _detailActorNumber;
 
-            // Also toggle the game's built-in mute on the scoreboard
-            var line = FindScoreboardLine(_detailActorNumber);
-            if (line != null)
-            {
-                line.PressButton(true,  GorillaPlayerLineButton.ButtonType.Mute);
-                line.PressButton(false, GorillaPlayerLineButton.ButtonType.Mute);
-            }
+            // Same rule as the scoreboard button: an auto-muted player gets unmuted
+            // (manual override), otherwise the manual mute flips.
+            bool manual = IsGameMuted(actor, out bool auto);
+            SetGameMute(actor, !(manual || auto));
 
+            // A voice the old volume-0 mute silenced must come back on unmute.
+            RestoreZeroVolumeVoices();
             UpdateMuteLabel();
         }
 
@@ -1095,7 +1380,7 @@ namespace YizziCamModV2.Comps
                 // Restore all non-muted players to normal volume
                 foreach (var kvp in _voiceSourceCache)
                 {
-                    if (kvp.Value != null && !_mutedActors.Contains(kvp.Key))
+                    if (kvp.Value != null)
                         kvp.Value.volume = 1f;
                 }
             }
@@ -1114,7 +1399,7 @@ namespace YizziCamModV2.Comps
             _audioDumpDone = true;
             try
             {
-                var path = Path.Combine(Application.dataPath, "..", "BepInEx", "plugins", "YizziAudioDump.txt");
+                var path = ModPaths.File("YizziAudioDump.txt");
                 using (var sw = new StreamWriter(path, false))
                 {
                     var allSrc = FindObjectsOfType<AudioSource>(true);
@@ -1153,12 +1438,199 @@ namespace YizziCamModV2.Comps
 
         void UpdateMuteLabel()
         {
+            if (_detailActorNumber <= 0) return;
+            SetDetailButtonLabel("RPMute", MuteLabel(_detailActorNumber));
+        }
+
+        void SetDetailButtonLabel(string buttonName, string label)
+        {
             foreach (var go in _detailItems)
             {
-                if (go == null || go.name != "RPMute") continue;
+                if (go == null || go.name != buttonName) continue;
                 var txt = go.GetComponentInChildren<Text>(true);
-                if (txt != null) txt.text = _detailMuted ? "UNMUTE" : "MUTE";
+                if (txt != null && txt.text != label) txt.text = label;
             }
+        }
+
+        // ── Reporting ────────────────────────────────────────────────────────────
+        // The scoreboard's HATE SPEECH / TOXICITY / CHEATING buttons end in
+        // GorillaPlayerScoreboardLine.SetReportState(false, type), which calls the static
+        // GorillaPlayerScoreboardLine.ReportPlayer(userId, type, nickName): one reliable
+        // Photon event (code 50, WebFlags 3 → server webhook) — no PlayFab round trip.
+        // The game sends each category once per player per room (reportedX flags, mirrored
+        // into GorillaScoreboardTotalUpdater.reportDict, cleared on leaving the room).
+        // Going through a scoreboard line instead depends on that line being loaded,
+        // bound to the right NetPlayer and not mid "report in progress", which is what
+        // made the old path slow or silently do nothing.
+
+        static readonly HashSet<string> _reportsSentThisRoom = new HashSet<string>();
+        static string _reportsRoomName;
+
+        static string ReportKey(string userId, GorillaPlayerLineButton.ButtonType type) => userId + "|" + (int)type;
+
+        static bool IsReportType(GorillaPlayerLineButton.ButtonType type) =>
+            type == GorillaPlayerLineButton.ButtonType.HateSpeech ||
+            type == GorillaPlayerLineButton.ButtonType.Toxicity ||
+            type == GorillaPlayerLineButton.ButtonType.Cheating;
+
+        static void SyncReportRoom()
+        {
+            string room = PhotonNetwork.InRoom ? PhotonNetwork.CurrentRoom?.Name : null;
+            if (room != _reportsRoomName)
+            {
+                _reportsRoomName = room;
+                _reportsSentThisRoom.Clear();
+            }
+        }
+
+        static bool IsAlreadyReported(int actorNumber, GorillaPlayerLineButton.ButtonType type)
+        {
+            SyncReportRoom();
+            string uid = GetPlayerUserId(actorNumber);
+            if (!string.IsNullOrEmpty(uid) && _reportsSentThisRoom.Contains(ReportKey(uid, type)))
+                return true;
+
+            try
+            {
+                var upd = GorillaScoreboardTotalUpdater.instance;
+                if (upd != null && upd.reportDict != null && upd.reportDict.TryGetValue(actorNumber, out var r))
+                {
+                    if (type == GorillaPlayerLineButton.ButtonType.HateSpeech && r.hateSpeech) return true;
+                    if (type == GorillaPlayerLineButton.ButtonType.Toxicity   && r.toxicity)   return true;
+                    if (type == GorillaPlayerLineButton.ButtonType.Cheating   && r.cheating)   return true;
+                }
+            }
+            catch { }
+
+            foreach (var line in ScoreboardLinesForActor(actorNumber))
+            {
+                if (type == GorillaPlayerLineButton.ButtonType.HateSpeech && line.reportedHateSpeech) return true;
+                if (type == GorillaPlayerLineButton.ButtonType.Toxicity   && line.reportedToxicity)   return true;
+                if (type == GorillaPlayerLineButton.ButtonType.Cheating   && line.reportedCheating)   return true;
+            }
+            return false;
+        }
+
+        static string ReportLabel(int actorNumber, GorillaPlayerLineButton.ButtonType type)
+        {
+            bool done = IsAlreadyReported(actorNumber, type);
+            switch (type)
+            {
+                case GorillaPlayerLineButton.ButtonType.HateSpeech: return done ? "HATE\nREPORTED"  : "HATE\nSPEECH";
+                case GorillaPlayerLineButton.ButtonType.Toxicity:   return done ? "TOXIC\nREPORTED" : "TOXIC\nITY";
+                case GorillaPlayerLineButton.ButtonType.Cheating:   return done ? "CHEAT\nREPORTED" : "CHEAT\nING";
+                default: return "";
+            }
+        }
+
+        static string ReportButtonName(GorillaPlayerLineButton.ButtonType type)
+        {
+            switch (type)
+            {
+                case GorillaPlayerLineButton.ButtonType.HateSpeech: return "RPHateSpeech";
+                case GorillaPlayerLineButton.ButtonType.Toxicity:   return "RPToxicity";
+                case GorillaPlayerLineButton.ButtonType.Cheating:   return "RPCheating";
+                default: return null;
+            }
+        }
+
+        /// <summary>
+        /// Reports the player open in the detail view, immediately, through the game's own
+        /// report call. Returns true when the report was sent (or this category was already
+        /// reported for this player in this room — the game only sends each once); false
+        /// when not in the detail view, the type is not a report category, or the player
+        /// cannot be resolved.
+        /// </summary>
+        public bool ReportDetailPlayer(GorillaPlayerLineButton.ButtonType type)
+        {
+            if (!_inDetail || _detailActorNumber <= 0) return false;
+            if (!IsReportType(type)) return false;
+            if (!PhotonNetwork.InRoom) return false;
+
+            int actor = _detailActorNumber;
+            InvalidateScoreboardCache();
+            var photon = FindPhotonPlayerByActor(actor);
+            if (photon == null || photon.IsLocal) return false;
+            string uid = GetPlayerUserId(actor);
+            if (string.IsNullOrEmpty(uid)) return false;
+
+            var lines = ScoreboardLinesForActor(actor);
+            bool sent;
+            if (IsAlreadyReported(actor, type))
+            {
+                sent = true;
+            }
+            else
+            {
+                // Same nickname the scoreboard line would send (its normalised visible name).
+                string nick = null;
+                foreach (var line in lines)
+                    if (!string.IsNullOrEmpty(line.playerNameVisible)) { nick = line.playerNameVisible; break; }
+                if (string.IsNullOrEmpty(nick))
+                {
+                    var rig = FindRigForActor(actor);
+                    nick = rig != null && !string.IsNullOrEmpty(rig.playerNameVisible) ? rig.playerNameVisible : photon.NickName;
+                }
+                nick ??= "";
+
+                try
+                {
+                    GorillaPlayerScoreboardLine.ReportPlayer(uid, type, nick);
+                    sent = true;
+                }
+                catch (System.Exception ex)
+                {
+                    BepInEx.Logging.Logger.CreateLogSource("YizziCam")
+                        .LogWarning("Report failed: " + ex.Message);
+                    return false;
+                }
+                SyncReportRoom();
+                _reportsSentThisRoom.Add(ReportKey(uid, type));
+            }
+
+            MarkReportedInGame(actor, type, lines);
+            string btn = ReportButtonName(type);
+            if (btn != null) SetDetailButtonLabel(btn, ReportLabel(actor, type));
+            return sent;
+        }
+
+        /// <summary>Mirrors the game's post-report state so the scoreboard shows the
+        /// report and the game won't send a duplicate from its own buttons.</summary>
+        static void MarkReportedInGame(int actorNumber, GorillaPlayerLineButton.ButtonType type,
+                                       List<GorillaPlayerScoreboardLine> lines)
+        {
+            bool hate  = type == GorillaPlayerLineButton.ButtonType.HateSpeech;
+            bool toxic = type == GorillaPlayerLineButton.ButtonType.Toxicity;
+            bool cheat = type == GorillaPlayerLineButton.ButtonType.Cheating;
+
+            foreach (var line in lines)
+            {
+                try
+                {
+                    line.reportedHateSpeech |= hate;
+                    line.reportedToxicity   |= toxic;
+                    line.reportedCheating   |= cheat;
+                    line.doneReporting = true;
+                    if (line.reportButton != null)
+                    {
+                        line.reportButton.isOn = true;
+                        line.reportButton.UpdateColor();
+                    }
+                }
+                catch { /* line UI not fully wired — state flags above still applied */ }
+            }
+
+            try
+            {
+                var upd = GorillaScoreboardTotalUpdater.instance;
+                if (upd == null || upd.reportDict == null) return;
+                upd.reportDict.TryGetValue(actorNumber, out var r);
+                r.hateSpeech |= hate;
+                r.toxicity   |= toxic;
+                r.cheating   |= cheat;
+                upd.reportDict[actorNumber] = r;
+            }
+            catch { }
         }
 
         void SetPageTitle(string text)
@@ -1224,7 +1696,6 @@ namespace YizziCamModV2.Comps
             _detailPlatformText = null;
             _detailInfoText = null;
             _detailJoinText = null;
-            _detailMuted = false;
         }
 
         public void HideDetail()
@@ -1232,13 +1703,10 @@ namespace YizziCamModV2.Comps
             _inDetail = false;
             _detailActorNumber = -1;
             _detailRig = null;
-            _detailRenderers = null;
-            _detailOrigLayers = null;
             _detailFpsText = null;
             _detailPlatformText = null;
             _detailInfoText = null;
             _detailJoinText = null;
-            _detailMuted = false;
 
             CleanupDetailCamera();
 
@@ -1257,6 +1725,7 @@ namespace YizziCamModV2.Comps
         public void CycleDetailView()
         {
             _detailViewIndex = (_detailViewIndex + 1) % 4;
+            _preview?.SetView(_detailViewIndex);
         }
 
         public bool IsInDetail => _inDetail;
@@ -1271,7 +1740,7 @@ namespace YizziCamModV2.Comps
         {
             if (_reportSbCache == null || Time.time - _reportSbCacheTime > 2f)
             {
-                _reportSbCache = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+                _reportSbCache = SharedScoreboardLines();
                 _reportSbCacheTime = Time.time;
             }
             foreach (var line in _reportSbCache)
@@ -1280,7 +1749,8 @@ namespace YizziCamModV2.Comps
                     return line;
             }
             // Cache might be stale — retry with fresh data
-            _reportSbCache = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+            InvalidateSceneCaches();
+            _reportSbCache = SharedScoreboardLines();
             _reportSbCacheTime = Time.time;
             foreach (var line in _reportSbCache)
             {
@@ -1344,132 +1814,82 @@ namespace YizziCamModV2.Comps
             box.size = new Vector3(1f, 1f, 0.05f);
             quad.AddComponent<YzGButton>();
 
-            _detailRT = new RenderTexture(256, 256, 16, RenderTextureFormat.ARGB32)
-            {
-                antiAliasing = 1,
-                name = "YizziDetailPreviewRT"
-            };
-            _detailRT.Create();
+            // RT matches the quad's 2:3 aspect so the model isn't stretched.
+            _preview = new ReportPlayerPreview(256, 384);
+            _preview.SetView(_detailViewIndex);
+            _preview.SetTarget(_detailRig);
 
             var sh = Shader.Find("Unlit/Texture")
                      ?? Shader.Find("Universal Render Pipeline/Unlit")
                      ?? Shader.Find("Sprites/Default");
-            var mat = new Material(sh) { mainTexture = _detailRT };
-            quad.GetComponent<MeshRenderer>().material = mat;
-
-            var camGo = new GameObject("YizziDetailPreviewCam");
-            camGo.transform.SetParent(null, false);
-            _detailCam = camGo.AddComponent<Camera>();
-            _detailCam.targetTexture = _detailRT;
-            _detailCam.clearFlags = CameraClearFlags.SolidColor;
-            _detailCam.backgroundColor = Color.black;
-            _detailCam.depth = -80;
-            _detailCam.nearClipPlane = 0.05f;
-            _detailCam.farClipPlane = 50f;
-            _detailCam.fieldOfView = 35f;
-            _detailCam.cullingMask = 0;
-            _detailCam.enabled = false;
+            _detailPreviewMat = new Material(sh) { mainTexture = _preview.Texture };
+            quad.GetComponent<MeshRenderer>().sharedMaterial = _detailPreviewMat;
 
             _detailItems.Add(previewRoot);
         }
 
         void CleanupDetailCamera()
         {
-            if (_detailCam != null && _detailCam.gameObject != null)
-                Destroy(_detailCam.gameObject);
-            _detailCam = null;
-            if (_detailRT != null)
-            {
-                _detailRT.Release();
-                Destroy(_detailRT);
-            }
-            _detailRT = null;
+            _preview?.Dispose();
+            _preview = null;
+            if (_detailPreviewMat != null) Destroy(_detailPreviewMat);
+            _detailPreviewMat = null;
         }
-
-        const int PreviewLayer = 31;
-
-        Renderer[] _detailRenderers;
-        int[]      _detailOrigLayers;
-        float      _detailNextRender;
-        const float DetailRenderInterval = 1f / 15f; // 15 fps preview to reduce GPU cost
 
         void RenderDetailPreview()
         {
-            if (_detailCam == null || _detailRig == null) return;
-
-            if (_detailCam.cullingMask == 0)
-            {
-                _detailCam.cullingMask = 1 << PreviewLayer;
-                Camera srcCam = null;
-                if (GorillaTagger.Instance != null && GorillaTagger.Instance.mainCamera != null)
-                    srcCam = GorillaTagger.Instance.mainCamera.GetComponent<Camera>();
-                if (srcCam == null) srcCam = Camera.main;
-                if (srcCam != null)
-                {
-                    var urpData = srcCam.GetComponent("UniversalAdditionalCameraData");
-                    if (urpData != null)
-                    {
-                        var myUrp = _detailCam.GetComponent("UniversalAdditionalCameraData");
-                        if (myUrp == null)
-                            _detailCam.gameObject.AddComponent(urpData.GetType());
-                    }
-                }
-            }
-
-            // Throttle renders to reduce GPU cost
-            if (Time.time < _detailNextRender) return;
-            _detailNextRender = Time.time + DetailRenderInterval;
-
-            UpdateDetailCameraPose();
-            _detailCam.enabled = false;
-
-            // Cache renderers so we don't allocate every frame
-            if (_detailRenderers == null)
-            {
-                _detailRenderers  = _detailRig.GetComponentsInChildren<Renderer>(true);
-                _detailOrigLayers = new int[_detailRenderers.Length];
-            }
-
-            for (int i = 0; i < _detailRenderers.Length; i++)
-            {
-                if (_detailRenderers[i] == null) { _detailRenderers = null; return; }
-                _detailOrigLayers[i] = _detailRenderers[i].gameObject.layer;
-                _detailRenderers[i].gameObject.layer = PreviewLayer;
-            }
-
-            _detailCam.Render();
-
-            for (int i = 0; i < _detailRenderers.Length; i++)
-                _detailRenderers[i].gameObject.layer = _detailOrigLayers[i];
+            if (_preview == null) return;
+            _preview.SetTarget(_detailRig);
+            _preview.Tick();
         }
 
-        void UpdateDetailCameraPose()
+        /// <summary>
+        /// Rigs are pooled by the game (VRRigCache): when a player leaves, their rig is
+        /// handed to whoever joins next. Close the detail view when the player is gone and
+        /// re-resolve the rig if it was recycled, so the preview never shows someone else.
+        /// </summary>
+        bool ValidateDetailTarget()
         {
-            if (_detailRig == null || _detailCam == null) return;
-            var body = _detailRig.transform;
-            var f = body.forward;
-            f.y = 0f;
-            if (f.sqrMagnitude < 1e-4f) f = Vector3.forward;
-            f.Normalize();
-            var right = Vector3.Cross(Vector3.up, f).normalized;
-            var origin = body.position + Vector3.up * -0.05f;
-            const float dist = 1.6f;
-            Vector3 camPos;
-            switch (_detailViewIndex)
+            if (FindPhotonPlayerByActor(_detailActorNumber) == null)
             {
-                case 0: camPos = origin + f * dist; break;
-                case 1: camPos = origin + right * dist; break;
-                case 2: camPos = origin - f * dist; break;
-                default: camPos = origin - right * dist; break;
+                HideDetail();
+                return false;
             }
-            _detailCam.transform.position = camPos;
-            _detailCam.transform.LookAt(origin, Vector3.up);
+
+            bool rigStale = _detailRig == null || !_detailRig.gameObject.activeInHierarchy;
+            if (!rigStale)
+            {
+                try
+                {
+                    var creator = _detailRig.Creator;
+                    if (creator != null && creator.ActorNumber != _detailActorNumber) rigStale = true;
+                }
+                catch { rigStale = true; }
+            }
+            if (rigStale)
+            {
+                InvalidateSceneCaches();
+                _detailRig = FindRigForActor(_detailActorNumber);
+                if (_detailRig != null)
+                {
+                    try
+                    {
+                        var creator = _detailRig.Creator;
+                        if (creator != null && creator.ActorNumber != _detailActorNumber) _detailRig = null;
+                    }
+                    catch { _detailRig = null; }
+                }
+            }
+            return true;
         }
 
         void UpdateDetailInfo()
         {
             if (Time.time < _nextDetailFpsUpdate) return;
             _nextDetailFpsUpdate = Time.time + 0.5f;
+
+            if (!ValidateDetailTarget()) return;
+            UpdateMuteLabel();
 
             // Update FPS and platform labels
             if (_detailRig != null)
@@ -1501,7 +1921,10 @@ namespace YizziCamModV2.Comps
             }
 
             if (_detailJoinText != null)
-                _detailJoinText.text = FormatAccountCreation(_detailActorNumber);
+            {
+                RequestAccountCreationDate(_detailActorNumber); // no-op unless a retry is due
+                _detailJoinText.text = FormatJoinLabel(_detailActorNumber);
+            }
         }
 
 
@@ -1518,81 +1941,357 @@ namespace YizziCamModV2.Comps
         }
 
         // ── Account creation date (via PlayFab) ──────────────────────────────
+        // Gorilla Tag's PlayFab title rejects GetAccountInfo for other players ("Action
+        // not authorized by title"), which is why the date never resolved. The title does
+        // allow GetPlayerProfile with ShowCreated (its client profile constraints are
+        // ShowDisplayName + ShowCreated only — asking for anything else fails the whole
+        // call with "Invalid view constraints"). The Photon UserId is the PlayFab id
+        // (Photon custom auth uses the PlayFab session ticket).
+        // Cached per PlayFab id, since Photon reuses actor numbers across rooms.
 
-        public static string FormatAccountCreation(int actorNumber)
+        const int CreationMaxAttempts = 4;
+        static readonly Dictionary<string, System.DateTime?> _createdByPlayFabId = new Dictionary<string, System.DateTime?>();
+        static readonly HashSet<string> _createdPending = new HashSet<string>();
+        static readonly Dictionary<string, float> _createdRetryAt = new Dictionary<string, float>();
+        static readonly Dictionary<string, int> _createdFailures = new Dictionary<string, int>();
+
+        static string PlayFabIdForActor(int actorNumber)
         {
-            if (_pendingCreationLookups.Contains(actorNumber))
-                return "...";
-            if (!_acctCreationCache.TryGetValue(actorNumber, out System.DateTime? dt) || dt == null)
-                return "?";
-            return dt.Value.ToString("M/d/yyyy");
+            var photonPlayer = FindPhotonPlayerByActor(actorNumber);
+            return ResolveUserIdForActor(actorNumber, photonPlayer);
         }
 
+        /// <summary>
+        /// Account creation date for name tags / the detail view: "M/d/yyyy" once known,
+        /// "..." while loading (or waiting for a retry), "N/A" when PlayFab has no date
+        /// for the player or every attempt failed.
+        /// </summary>
+        public static string FormatAccountCreation(int actorNumber)
+        {
+            string pfId = PlayFabIdForActor(actorNumber);
+            if (string.IsNullOrEmpty(pfId))
+                return FindPhotonPlayerByActor(actorNumber) == null ? "N/A" : "...";
+            if (_createdByPlayFabId.TryGetValue(pfId, out System.DateTime? dt))
+                return dt.HasValue
+                    ? dt.Value.ToLocalTime().ToString("dd/MMM/yyyy", System.Globalization.CultureInfo.InvariantCulture)
+                    : "N/A";
+            return "...";
+        }
+
+        static string FormatJoinLabel(int actorNumber) => "JOINED: " + FormatAccountCreation(actorNumber);
+
+        /// <summary>Starts (or retries, once its back-off has elapsed) the PlayFab lookup.
+        /// Cheap to call every frame; it self-deduplicates.</summary>
         public static void RequestAccountCreationDate(int actorNumber)
         {
-            if (_acctCreationCache.ContainsKey(actorNumber) || _pendingCreationLookups.Contains(actorNumber))
-                return;
-
-            var photonPlayer = FindPhotonPlayerByActor(actorNumber);
-            string userId = ResolveUserIdForActor(actorNumber, photonPlayer);
+            string userId = PlayFabIdForActor(actorNumber);
             if (string.IsNullOrEmpty(userId)) return;
+            if (_createdByPlayFabId.ContainsKey(userId) || _createdPending.Contains(userId)) return;
+            if (_createdRetryAt.TryGetValue(userId, out float retryAt) && Time.unscaledTime < retryAt) return;
 
-            _pendingCreationLookups.Add(actorNumber);
+            bool loggedIn;
+            try { loggedIn = PlayFabClientAPI.IsClientLoggedIn(); }
+            catch { loggedIn = false; }
+            if (!loggedIn)
+            {
+                _createdRetryAt[userId] = Time.unscaledTime + 5f;
+                return;
+            }
+
+            _createdPending.Add(userId);
 
             if (PhotonUserIdLooksLikeSteam(userId))
             {
                 string steam64 = ExtractSteam64(userId);
                 if (string.IsNullOrEmpty(steam64))
                 {
-                    _pendingCreationLookups.Remove(actorNumber);
+                    CompleteCreationLookup(userId, null);
                     return;
                 }
                 PlayFabClientAPI.GetPlayFabIDsFromSteamIDs(
                     new GetPlayFabIDsFromSteamIDsRequest { SteamStringIDs = new List<string> { steam64 } },
                     res =>
                     {
-                        string pfId = res.Data?.FirstOrDefault()?.PlayFabId;
+                        string pfId = res?.Data?.FirstOrDefault()?.PlayFabId;
                         if (!string.IsNullOrEmpty(pfId))
-                            FetchAccountCreationInfo(actorNumber, pfId);
+                            FetchAccountCreated(userId, pfId);
                         else
-                            FinishCreationLookup(actorNumber, null);
+                            CompleteCreationLookup(userId, null);
                     },
-                    err => FinishCreationLookup(actorNumber, null));
+                    err => FailCreationLookup(userId, err));
             }
             else
             {
-                FetchAccountCreationInfo(actorNumber, userId);
+                FetchAccountCreated(userId, userId);
             }
         }
 
-        static void FetchAccountCreationInfo(int actorNumber, string playFabId)
+        static void FetchAccountCreated(string cacheKey, string playFabId)
         {
+            try
+            {
+                PlayFabClientAPI.GetPlayerProfile(
+                    new GetPlayerProfileRequest
+                    {
+                        PlayFabId = playFabId,
+                        ProfileConstraints = new PlayerProfileViewConstraints { ShowCreated = true }
+                    },
+                    res => CompleteCreationLookup(cacheKey, res?.PlayerProfile?.Created),
+                    err => FailCreationLookup(cacheKey, err));
+            }
+            catch (System.Exception ex)
+            {
+                _createdPending.Remove(cacheKey);
+                _createdRetryAt[cacheKey] = Time.unscaledTime + 10f;
+                LogPlatformDiag("created-ex", -1, playFabId, ex.Message, null);
+            }
+        }
+
+        static void FailCreationLookup(string cacheKey, PlayFabError err)
+        {
+            _createdPending.Remove(cacheKey);
+            _createdFailures.TryGetValue(cacheKey, out int failures);
+            failures++;
+            _createdFailures[cacheKey] = failures;
+
+            string msg = err?.ErrorMessage ?? "";
+            LogPlatformDiag("created-err", -1, cacheKey, msg, null);
+
+            // Title settings can't change mid-session; transient errors (rate limits,
+            // connection drops) get exponential back-off: 5 s, 15 s, 45 s.
+            bool permanent = msg.IndexOf("constraint", System.StringComparison.OrdinalIgnoreCase) >= 0
+                          || msg.IndexOf("not authorized", System.StringComparison.OrdinalIgnoreCase) >= 0
+                          || msg.IndexOf("not found", System.StringComparison.OrdinalIgnoreCase) >= 0;
+            if (permanent || failures >= CreationMaxAttempts)
+                CompleteCreationLookup(cacheKey, null);
+            else
+                _createdRetryAt[cacheKey] = Time.unscaledTime + 5f * Mathf.Pow(3f, failures - 1);
+        }
+
+        static void CompleteCreationLookup(string cacheKey, System.DateTime? created)
+        {
+            _createdPending.Remove(cacheKey);
+            _createdRetryAt.Remove(cacheKey);
+            _createdByPlayFabId[cacheKey] = created;
+
+            var inst = Instance;
+            if (inst == null || !inst._inDetail || inst._detailJoinText == null) return;
+            if (PlayFabIdForActor(inst._detailActorNumber) == cacheKey)
+                inst._detailJoinText.text = FormatJoinLabel(inst._detailActorNumber);
+        }
+
+        // ── Authoritative platform via PlayFab GetPlayerProfile ───────────────────
+        // Gorilla Tag authenticates through PlayFab, so the Photon UserId is the player's
+        // PlayFab id (never a raw SteamID64) — meaning there is *no* usable per-player
+        // Steam signal on the network layer. The one reliable source is the player's
+        // PlayFab profile, which lists the login providers the account is linked to
+        // (Steam / PSN / Custom = Meta-Quest). GetPlayerProfile is already used by the
+        // base game, and its per-field visibility is controlled by title settings, so we
+        // fall back to GetAccountInfo if the profile constraints are not permitted.
+        static readonly HashSet<int> _platformLookupPending = new HashSet<int>();
+        static readonly HashSet<int> _platformLookupDone    = new HashSet<int>();
+
+        /// <summary>Records a definitively-resolved platform for an actor and pushes it
+        /// to the rig cache and any open detail panel.</summary>
+        static void SetActorPlatform(int actorNumber, string platform)
+        {
+            if (string.IsNullOrEmpty(platform)) return;
+
+            _actorOriginationPlatform[actorNumber] = platform;
+            _platformLookupDone.Add(actorNumber);
+
+            var rig = FindRigForActorStatic(actorNumber);
+            if (rig != null) NameTagManager.SetCachedPlatform(rig, platform);
+
+            if (Instance != null && Instance._detailActorNumber == actorNumber
+                && Instance._detailPlatformText != null)
+                Instance._detailPlatformText.text = "PLATFORM: " + platform;
+        }
+
+        /// <summary>Kicks off the async PlayFab profile lookup that resolves a player's
+        /// platform. Safe to call repeatedly; it self-deduplicates.</summary>
+        static void RequestPlatformInfo(int actorNumber)
+        {
+            if (_actorOriginationPlatform.ContainsKey(actorNumber)) return;
+            if (_platformLookupPending.Contains(actorNumber) || _platformLookupDone.Contains(actorNumber)) return;
+
+            var photonPlayer = FindPhotonPlayerByActor(actorNumber);
+            string playFabId = ResolveUserIdForActor(actorNumber, photonPlayer);
+            // No id yet (rig/scoreboard not ready) — leave un-marked so we retry later.
+            if (string.IsNullOrEmpty(playFabId)) return;
+
+            // Once the title has rejected both lookups, every further call would fail
+            // the same way and just eat into the PlayFab client rate limit.
+            if (_profilePlatformRejected && _acctInfoRejected) { _platformLookupDone.Add(actorNumber); return; }
+            if (_profilePlatformRejected) { FetchPlatformFromAccountInfo(actorNumber, playFabId); return; }
+
+            _platformLookupPending.Add(actorNumber);
+
+            var req = new GetPlayerProfileRequest
+            {
+                PlayFabId = playFabId,
+                ProfileConstraints = new PlayerProfileViewConstraints
+                {
+                    ShowLinkedAccounts = true,
+                    ShowOrigination    = true,
+                    ShowCreated        = true
+                }
+            };
+
+            PlayFabClientAPI.GetPlayerProfile(req,
+                res =>
+                {
+                    _platformLookupPending.Remove(actorNumber);
+                    string plat = PlatformFromProfile(res?.PlayerProfile);
+                    LogPlatformDiag("profile", actorNumber, playFabId, DescribeProfile(res?.PlayerProfile), plat);
+                    if (!string.IsNullOrEmpty(plat))
+                        SetActorPlatform(actorNumber, plat);
+                    else
+                        FetchPlatformFromAccountInfo(actorNumber, playFabId); // constraints stripped → try account info
+                },
+                err =>
+                {
+                    _platformLookupPending.Remove(actorNumber);
+                    if (!_profilePlatformRejected)
+                        LogPlatformDiag("profile-err", actorNumber, playFabId, err?.ErrorMessage, null);
+                    if ((err?.ErrorMessage ?? "").IndexOf("view constraints", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                        _profilePlatformRejected = true;
+                    FetchPlatformFromAccountInfo(actorNumber, playFabId);
+                });
+        }
+
+        static bool _profilePlatformRejected;
+        static bool _acctInfoRejected;
+
+        /// <summary>Fallback platform lookup via GetAccountInfo (used when the profile
+        /// call is not permitted to expose linked accounts / origination).</summary>
+        static void FetchPlatformFromAccountInfo(int actorNumber, string playFabId)
+        {
+            if (_actorOriginationPlatform.ContainsKey(actorNumber)) { _platformLookupDone.Add(actorNumber); return; }
+            if (_acctInfoRejected) { _platformLookupDone.Add(actorNumber); return; }
+
             PlayFabClientAPI.GetAccountInfo(
                 new GetAccountInfoRequest { PlayFabId = playFabId },
-                res => FinishCreationLookup(actorNumber, res.AccountInfo?.Created),
-                err => FinishCreationLookup(actorNumber, null));
+                res =>
+                {
+                    string plat = PlatformFromAccountInfo(res?.AccountInfo);
+                    LogPlatformDiag("acct", actorNumber, playFabId, DescribeAccountInfo(res?.AccountInfo), plat);
+                    if (!string.IsNullOrEmpty(plat)) SetActorPlatform(actorNumber, plat);
+                    _platformLookupDone.Add(actorNumber); // tried both sources; stop re-querying
+                },
+                err =>
+                {
+                    if (!_acctInfoRejected)
+                        LogPlatformDiag("acct-err", actorNumber, playFabId, err?.ErrorMessage, null);
+                    if ((err?.ErrorMessage ?? "").IndexOf("not authorized", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                        _acctInfoRejected = true;
+                    _platformLookupDone.Add(actorNumber);
+                });
         }
 
-        static void FinishCreationLookup(int actorNumber, System.DateTime? created)
+        /// <summary>Maps a PlayFab profile's linked accounts / origination to a platform.</summary>
+        static string PlatformFromProfile(PlayFab.ClientModels.PlayerProfileModel profile)
         {
-            _acctCreationCache[actorNumber] = created;
-            _pendingCreationLookups.Remove(actorNumber);
+            if (profile == null) return null;
 
-            // Creation-date platform fallback (mirrors TooMuchInfo OculusPayDay logic):
-            // if cosmetics gave no platform signal and account was created after the
-            // Meta/standalone era began, the player is almost certainly on Quest.
-            var rig = TabletReport.FindRigForActorStatic(actorNumber);
-            if (rig != null && NameTagManager.GetCachedPlatform(rig) == null
-                && created.HasValue && created.Value > _oculusPayDay)
+            var providers = new List<PlayFab.ClientModels.LoginIdentityProvider>();
+            if (profile.Origination.HasValue) providers.Add(profile.Origination.Value);
+            if (profile.LinkedAccounts != null)
+                foreach (var la in profile.LinkedAccounts)
+                    if (la?.Platform != null) providers.Add(la.Platform.Value);
+
+            return PlatformFromProviders(providers);
+        }
+
+        static string PlatformFromProviders(List<PlayFab.ClientModels.LoginIdentityProvider> providers)
+        {
+            bool quest = false;
+            foreach (var p in providers)
             {
-                NameTagManager.SetCachedPlatform(rig, "QUEST");
+                switch (p)
+                {
+                    case PlayFab.ClientModels.LoginIdentityProvider.Steam:
+                        return "STEAM";                       // definitive — Steam wins over everything
+                    case PlayFab.ClientModels.LoginIdentityProvider.PSN:
+                        return "PSVR";
+                    case PlayFab.ClientModels.LoginIdentityProvider.Custom:
+                    case PlayFab.ClientModels.LoginIdentityProvider.AndroidDevice:
+                    case PlayFab.ClientModels.LoginIdentityProvider.GooglePlay:
+                    case PlayFab.ClientModels.LoginIdentityProvider.NintendoSwitch:
+                        quest = true;                         // Meta Quest / standalone storefront
+                        break;
+                }
+            }
+            return quest ? "QUEST" : null;
+        }
+
+        // ── platform-detection diagnostics ───────────────────────────────────────
+        // Concise per-player log (once per player) so the exact PlayFab response that
+        // drove each platform label can be verified from the BepInEx log if needed.
+        static void LogPlatformDiag(string src, int actor, string pfId, string detail, string result)
+        {
+            try
+            {
+                UnityEngine.Debug.Log($"[YizziPlatform] {src} actor={actor} pf={pfId} => {(string.IsNullOrEmpty(result) ? "(none)" : result)} | {detail}");
+            }
+            catch { }
+        }
+
+        static string DescribeProfile(PlayFab.ClientModels.PlayerProfileModel p)
+        {
+            if (p == null) return "profile=null";
+            string linked = "-";
+            if (p.LinkedAccounts != null && p.LinkedAccounts.Count > 0)
+            {
+                var parts = new List<string>();
+                foreach (var la in p.LinkedAccounts)
+                    parts.Add(la?.Platform?.ToString() ?? "?");
+                linked = string.Join(",", parts);
+            }
+            return $"orig={(p.Origination.HasValue ? p.Origination.Value.ToString() : "-")} linked=[{linked}]";
+        }
+
+        static string DescribeAccountInfo(PlayFab.ClientModels.UserAccountInfo a)
+        {
+            if (a == null) return "account=null";
+            return $"orig={(a.TitleInfo?.Origination.HasValue == true ? a.TitleInfo.Origination.Value.ToString() : "-")} " +
+                   $"steam={(a.SteamInfo != null)} psn={(a.PsnInfo != null)} custom={(a.CustomIdInfo != null)}";
+        }
+
+        /// <summary>
+        /// Maps a PlayFab account's linked-login / origination data to a platform label.
+        /// Returns null when PlayFab exposes no usable signal (title privacy settings can
+        /// strip the linked-account blocks for other players; <see cref="UserTitleInfo.Origination"/>
+        /// is non-PII and is the field that reliably survives).
+        /// </summary>
+        static string PlatformFromAccountInfo(PlayFab.ClientModels.UserAccountInfo info)
+        {
+            if (info == null) return null;
+
+            // Definitive linked-account blocks (present when the title lets clients see them).
+            if (info.SteamInfo != null) return "STEAM";
+            if (info.PsnInfo   != null) return "PSVR";
+
+            // Origination = how the account first authenticated. Gorilla Tag logs Steam
+            // users in via LoginWithSteam (Origination = Steam) and Meta/Quest users via
+            // LoginWithCustomID using the Oculus id (Origination = CustomId).
+            var orig = info.TitleInfo?.Origination;
+            if (orig.HasValue)
+            {
+                switch (orig.Value)
+                {
+                    case PlayFab.ClientModels.UserOrigination.Steam:
+                        return "STEAM";
+                    case PlayFab.ClientModels.UserOrigination.PSN:
+                        return "PSVR";
+                    case PlayFab.ClientModels.UserOrigination.CustomId:
+                    case PlayFab.ClientModels.UserOrigination.ServerCustomId:
+                    case PlayFab.ClientModels.UserOrigination.Android:
+                        return "QUEST"; // Meta Quest standalone (and Android-store peers)
+                }
             }
 
-            if (Instance == null || Instance._detailActorNumber != actorNumber) return;
-            if (Instance._detailJoinText != null)
-                Instance._detailJoinText.text = FormatAccountCreation(actorNumber);
-            if (Instance._detailPlatformText != null)
-                Instance._detailPlatformText.text = "PLATFORM: " + DetectPlatform(actorNumber);
+            return null;
         }
 
         static string ExtractSteam64(string userId)
@@ -1622,11 +2321,21 @@ namespace YizziCamModV2.Comps
             }
         }
 
-        // Account-creation date cache (actor number → creation date, null = lookup failed)
-        static readonly Dictionary<int, System.DateTime?> _acctCreationCache     = new Dictionary<int, System.DateTime?>();
-        static readonly HashSet<int>                      _pendingCreationLookups = new HashSet<int>();
-        // Accounts created after this date with no other platform signal are Quest standalone
-        static readonly System.DateTime                   _oculusPayDay          = new System.DateTime(2023, 2, 6);
+        // Authoritative platform derived from the PlayFab account (actor → "STEAM"/"QUEST"/…)
+        static readonly Dictionary<int, string>           _actorOriginationPlatform = new Dictionary<int, string>();
+
+        /// <summary>
+        /// Drops every per-actor PlayFab cache entry for a player. Photon reuses actor
+        /// numbers across rooms, so a stale platform would otherwise be attributed to
+        /// whoever inherits the number next. Call on player-leave. (Creation dates are
+        /// keyed by PlayFab id, so they stay valid and are reused if the player returns.)
+        /// </summary>
+        internal static void ForgetActor(int actorNumber)
+        {
+            _actorOriginationPlatform.Remove(actorNumber);
+            _platformLookupPending.Remove(actorNumber);
+            _platformLookupDone.Remove(actorNumber);
+        }
 
         static readonly FieldInfo _fpsField = typeof(VRRig).GetField("fps",
             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -1662,7 +2371,7 @@ namespace YizziCamModV2.Comps
             if (!string.IsNullOrWhiteSpace(photonPlayer?.UserId))
                 return photonPlayer.UserId.Trim();
 
-            foreach (var line in FindObjectsOfType<GorillaPlayerScoreboardLine>(true))
+            foreach (var line in SharedScoreboardLines())
             {
                 if (line == null || line.playerActorNumber != actorNumber) continue;
 
@@ -1703,17 +2412,50 @@ namespace YizziCamModV2.Comps
         /// <summary>Public entry-point used by NameTagManager (same logic as internal DetectPlatform).</summary>
         public static string DetectPlatformPublic(int actorNumber) => DetectPlatform(actorNumber);
 
+        // Set when detection fell all the way through to the coarse heuristic
+        // fallback, i.e. the answer is a guess rather than a hard signal. Lets
+        // NameTagManager re-resolve such players later instead of caching a
+        // possibly-wrong platform forever.
+        static bool _lastDetectWasGuess;
+
+        /// <summary>
+        /// Same as <see cref="DetectPlatformPublic(int)"/> but also reports whether the
+        /// result came from the low-confidence fallback path.
+        /// </summary>
+        public static string DetectPlatformPublic(int actorNumber, out bool wasGuess)
+        {
+            _lastDetectWasGuess = false;
+            string result = DetectPlatform(actorNumber);
+            wasGuess = _lastDetectWasGuess;
+            return result;
+        }
+
         static string DetectPlatform(int actorNumber)
         {
+            // Ensures the per-player ping patch set is installed (used elsewhere).
+            NameTagManager.EnsurePlatformPatches();
+
             var player = FindPhotonPlayerByActor(actorNumber);
             if (player == null)
                 return GuessRemainderForKnownRemotePlayer(null);
 
-            // TooMuchInfo cosmetics-based platform cache (most accurate)
+            // Cosmetics/PlayFab-derived platform cache on the rig (authoritative once set)
             var rig2 = FindRigForActor(actorNumber);
             var cachedPlatform = NameTagManager.GetCachedPlatform(rig2);
             if (!string.IsNullOrEmpty(cachedPlatform))
                 return cachedPlatform;
+
+            // Authoritative platform from the player's PlayFab account (linked login /
+            // origination). This is the strongest signal for a remote player. If we
+            // don't have it yet, kick off the async lookup that will populate it; the
+            // next detection pass (or the 2 Hz name-tag refresh) will return it.
+            if (_actorOriginationPlatform.TryGetValue(actorNumber, out string originationPlat)
+                && !string.IsNullOrEmpty(originationPlat))
+            {
+                if (rig2 != null) NameTagManager.SetCachedPlatform(rig2, originationPlat);
+                return originationPlat;
+            }
+            RequestPlatformInfo(actorNumber);
 
             // GT-native platform: game broadcasts each player's platform in custom properties.
             if (player.CustomProperties != null)
@@ -1811,6 +2553,9 @@ namespace YizziCamModV2.Comps
         /// <summary>PC lobbies skew Steam; subtier/SDK/Photon usually split crossplay before this.</summary>
         static string GuessRemainderForKnownRemotePlayer(Photon.Realtime.Player player)
         {
+            // Everything from here down is inference, not a hard platform signal.
+            _lastDetectWasGuess = true;
+
             if (player != null && player.IsLocal)
                 return CoarseGuessFromRunningClient();
 
@@ -1822,13 +2567,16 @@ namespace YizziCamModV2.Comps
                     if (PhotonUserIdLooksLikeSteam(uidQ)
                         || CustomPropsContainBoundedSteamAccount(player.CustomProperties))
                         return "STEAM";
+
+                    if (PlayerRunsPropertySettingMods(player))
+                        return "STEAM";
                 }
 
                 return "QUEST";
             }
 
             if (player == null)
-                return "STEAM";
+                return "QUEST";
 
             string uid = ResolveUserIdForActor(player.ActorNumber, player);
             if (PhotonUserIdLooksLikeSteam(uid) || CustomPropsContainBoundedSteamAccount(player.CustomProperties))
@@ -1842,7 +2590,34 @@ namespace YizziCamModV2.Comps
             if (RemoteVrrigSdkDiffersFromLocalDesktop(player.ActorNumber))
                 return "QUEST";
 
-            return "STEAM";
+            // Heuristic PC/Steam hint (what working GT checker mods rely on): the base
+            // game only ever sets one player custom property ("didTutorial"), so any
+            // player carrying two or more Photon custom properties is running a
+            // property-setting mod — overwhelmingly a PC/Steam client in the GT
+            // ecosystem. This is the signal that made Steam detection work before; it is
+            // still only a guess and is overridden by the definitive PlayFab/ranked
+            // result once it resolves.
+            if (PlayerRunsPropertySettingMods(player))
+                return "STEAM";
+
+            // No positive signal at all. The overwhelming majority of remaining Gorilla
+            // Tag players are on Meta Quest, and this branch is only reached before the
+            // authoritative PlayFab lookup lands, so defaulting to Quest (rather than
+            // Steam) is both more accurate and self-correcting once the profile resolves.
+            return "QUEST";
+        }
+
+        /// <summary>
+        /// Heuristic PC/Steam hint. Gorilla Tag itself only ever sets a single player
+        /// custom property ("didTutorial"), so a player carrying two or more Photon
+        /// custom properties is running a property-setting BepInEx mod — which in the GT
+        /// ecosystem is overwhelmingly a PC/Steam client (Quest players very rarely run
+        /// such mods). A guess, never authoritative: a definitive PlayFab-origination or
+        /// ranked-subtier result replaces it on a later detection pass.
+        /// </summary>
+        static bool PlayerRunsPropertySettingMods(Photon.Realtime.Player player)
+        {
+            return player?.CustomProperties != null && player.CustomProperties.Count >= 2;
         }
 
         static readonly Regex _rxWholeWordSteam = new Regex(@"\bsteam\b", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -2314,12 +3089,83 @@ namespace YizziCamModV2.Comps
 
         public static VRRig FindRigForActorStatic(int actorNumber) => FindRigForActor(actorNumber);
 
+        // ── Shared cached scene lookups ──────────────────────────────────────────
+        // FindObjectsOfType<T>(true) walks every object in the scene (including
+        // inactive ones) and costs several ms in a full lobby. DetectPlatform's
+        // fallback chain calls FindRigForActor 8-10 times per player, and each of
+        // those used to run 1-2 of those scans. With 9 players resolving in the
+        // same RefreshData tick that was ~90 full-scene scans in a single frame,
+        // which is what produced the join lag spike. Everything now goes through
+        // these short-TTL caches instead.
+        const float SceneScanTtl = 1.0f;
+
+        static GorillaPlayerScoreboardLine[] _sharedSbLines;
+        static float _sharedSbLinesExpiry;
+        static VRRig[] _sharedRigs;
+        static float _sharedRigsExpiry;
+        static readonly Dictionary<int, VRRig> _rigByActor = new Dictionary<int, VRRig>();
+        static float _rigByActorExpiry;
+
+        internal static GorillaPlayerScoreboardLine[] SharedScoreboardLines()
+        {
+            if (_sharedSbLines == null || Time.unscaledTime >= _sharedSbLinesExpiry)
+            {
+                _sharedSbLines = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+                _sharedSbLinesExpiry = Time.unscaledTime + SceneScanTtl;
+            }
+            return _sharedSbLines;
+        }
+
+        internal static VRRig[] SharedRigs()
+        {
+            if (_sharedRigs == null || Time.unscaledTime >= _sharedRigsExpiry)
+            {
+                _sharedRigs = FindObjectsOfType<VRRig>(true);
+                _sharedRigsExpiry = Time.unscaledTime + SceneScanTtl;
+            }
+            return _sharedRigs;
+        }
+
+        /// <summary>Drops every cached scene scan. Call on player join/leave/room change.</summary>
+        internal static void InvalidateSceneCaches()
+        {
+            _sharedSbLines       = null;
+            _sharedRigs          = null;
+            _sharedSbLinesExpiry = 0f;
+            _sharedRigsExpiry    = 0f;
+            _rigByActorExpiry    = 0f;
+            _rigByActor.Clear();
+        }
+
         static VRRig FindRigForActor(int actorNumber)
         {
             if (actorNumber <= 0) return null;
 
+            if (Time.unscaledTime >= _rigByActorExpiry)
+            {
+                _rigByActor.Clear();
+                _rigByActorExpiry = Time.unscaledTime + SceneScanTtl;
+            }
+            else if (_rigByActor.TryGetValue(actorNumber, out VRRig cachedRig))
+            {
+                // Unity's == operator reports destroyed objects as null.
+                if (cachedRig != null) return cachedRig;
+                _rigByActor.Remove(actorNumber);
+            }
+
+            VRRig found = FindRigForActorUncached(actorNumber);
+            // Only positives are memoised, so a not-yet-spawned rig keeps retrying;
+            // that retry is cheap because it reuses the cached scene arrays.
+            if (found != null) _rigByActor[actorNumber] = found;
+            return found;
+        }
+
+        static VRRig FindRigForActorUncached(int actorNumber)
+        {
+            if (actorNumber <= 0) return null;
+
             // Scoreboard binds actorNr → networked rig (much more reliable than nick matching)
-            foreach (var sbLine in FindObjectsOfType<GorillaPlayerScoreboardLine>(true))
+            foreach (var sbLine in SharedScoreboardLines())
             {
                 if (sbLine == null || sbLine.playerActorNumber != actorNumber) continue;
                 var linked = sbLine.playerVRRig;
@@ -2339,7 +3185,7 @@ namespace YizziCamModV2.Comps
             if (string.IsNullOrEmpty(targetName)) return null;
 
             VRRig inactiveFallback = null;
-            var rigs = FindObjectsOfType<VRRig>(true);
+            var rigs = SharedRigs();
             foreach (var rig in rigs)
             {
                 if (rig.isOfflineVRRig) continue;
@@ -2360,7 +3206,7 @@ namespace YizziCamModV2.Comps
             _dumpDone = true;
             try
             {
-                var path = Path.Combine(Application.dataPath, "..", "BepInEx", "plugins", "YizziRigDump.txt");
+                var path = ModPaths.File("YizziRigDump.txt");
                 using (var sw = new StreamWriter(path, false))
                 {
                     sw.WriteLine($"=== Target actor = {player?.ActorNumber}, rig = {(rig != null ? rig.name : "NULL")} ===\n");
@@ -2490,7 +3336,7 @@ namespace YizziCamModV2.Comps
                 if (p.IsLocal) continue;
                 hash = hash * 31 + p.ActorNumber;
             }
-            var lines = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+            var lines = SharedScoreboardLines();
             foreach (var line in lines)
             {
                 if (line.playerActorNumber <= 0) continue;
@@ -2551,7 +3397,7 @@ namespace YizziCamModV2.Comps
         static Dictionary<int, SwatchEntry> BuildSwatchMap()
         {
             var map = new Dictionary<int, SwatchEntry>();
-            var lines = FindObjectsOfType<GorillaPlayerScoreboardLine>(true);
+            var lines = SharedScoreboardLines();
 
             foreach (var line in lines)
             {
@@ -2577,7 +3423,7 @@ namespace YizziCamModV2.Comps
         static Dictionary<int, Color> BuildRigColorMap()
         {
             var map = new Dictionary<int, Color>();
-            var rigs = FindObjectsOfType<VRRig>(true);
+            var rigs = SharedRigs();
 
             foreach (var rig in rigs)
             {

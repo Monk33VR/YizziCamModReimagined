@@ -1,4 +1,7 @@
-﻿using System.Collections;
+﻿using System;
+using System.Collections;
+
+
 using UnityEngine;
 using UnityEngine.UI;
 #pragma warning disable CS0618
@@ -36,6 +39,7 @@ namespace YizziCamModV2.Comps
         void Start()
         {
             this.gameObject.layer = 18;
+            ButtonDiag.WriteHeaderOnce(this.gameObject);
         }
 
         void OnEnable()
@@ -52,15 +56,101 @@ namespace YizziCamModV2.Comps
         void OnDisable() { CameraController.Instance.canbeused = false; }
         void ButtonTimer()
         {
+            ResolveHands();
+
             if (!this.enabled)
             {
                 CameraController.Instance.canbeused = false;
             }
             CameraController.Instance.canbeused = true;
         }
+
+        // ---- Fingertip-only hand detection --------------------------------------
+        // Evidence from BepInEx\YizziButtonDiag.log (2026-08-09) showed exactly what
+        // touches a tablet button:
+        //
+        //   LeftHandTriggerCollider / RightHandTriggerCollider
+        //       Small SphereColliders carrying GorillaTriggerColliderHandIndicator.
+        //       These are the index-fingertip press colliders, and they are the very
+        //       same ones vanilla Gorilla Tag buttons respond to.
+        //
+        //   GorillaHandClimber
+        //       A large collider wrapping the WHOLE hand. Accepting this is what made
+        //       it so easy to hit the wrong button, so it is deliberately rejected.
+        //
+        // We therefore accept only the two fingertip colliders. The indicator-component
+        // check remains solely as a fallback for the case where GorillaTagger stops
+        // exposing those fields, so a future rename still cannot kill the buttons.
+
+        static GameObject _leftTip, _rightTip;
+        static float _nextHandResolve;
+
+        static void ResolveHands()
+        {
+            if (_leftTip != null && _rightTip != null) return;
+            if (Time.unscaledTime < _nextHandResolve) return;   // re-probe at most once a second
+            _nextHandResolve = Time.unscaledTime + 1f;
+
+            var gt = GorillaTagger.Instance;
+            if (gt == null) return;
+            try
+            {
+                if (_leftTip == null)  _leftTip  = gt.leftHandTriggerCollider;
+                if (_rightTip == null) _rightTip = gt.rightHandTriggerCollider;
+            }
+            catch { /* fields unavailable on this build - fall back to the indicator */ }
+        }
+
+        internal static bool IsHandCollider(Collider col, out string reason)
+        {
+            reason = "none";
+            if (col == null) return false;
+
+            // Never let the tablet trigger its own buttons. Its child "Handle" contains
+            // the substring "hand", and the tablet gets re-parented under a hand when
+            // grabbed, so a root comparison is not enough - test against the tablet.
+            var cc = CameraController.Instance;
+            if (cc != null && cc.CameraTablet != null && col.transform.IsChildOf(cc.CameraTablet.transform))
+            {
+                reason = "self-tablet";
+                return false;
+            }
+
+            ResolveHands();
+
+            GameObject cgo = col.gameObject;
+
+            if (_leftTip  != null && cgo == _leftTip)  { reason = "fingertip-L"; return true; }
+            if (_rightTip != null && cgo == _rightTip) { reason = "fingertip-R"; return true; }
+
+            // If GorillaTagger handed us the fingertip references, trust them exclusively.
+            // Anything else touching the button is a palm / climber / world collider.
+            if (_leftTip != null || _rightTip != null)
+            {
+                reason = "not-fingertip";
+                return false;
+            }
+
+            // Fallback only when the references are unavailable.
+            if (col.GetComponent<GorillaTriggerColliderHandIndicator>() != null)
+            {
+                reason = "indicator";
+                return true;
+            }
+
+            return false;
+        }
+
         void OnTriggerEnter(Collider col)
         {
-            if (CameraController.Instance.canbeused && (col.name == "RightHandTriggerCollider" || col.name == "LeftHandTriggerCollider"))
+            string why;
+            bool isHand = IsHandCollider(col, out why);
+            bool usable = CameraController.Instance != null && CameraController.Instance.canbeused;
+
+            // Logged unconditionally — a REJECTED touch is exactly what we need to see.
+            ButtonDiag.LogTrigger(this, col, isHand, usable, why);
+
+            if (usable && isHand)
             {
                 CameraController.Instance.canbeused = false;
                 Invoke("ButtonTimer", 0.3f);
@@ -203,8 +293,7 @@ namespace YizziCamModV2.Comps
                     case "CameraClipBtn":
                         CameraController.Instance.ExtraPage.SetActive(false);
                         CameraController.Instance.CameraClipPage.SetActive(true);
-                        if (CameraController.Instance.ClipLagStatusText != null)
-                            CameraController.Instance.ClipLagStatusText.text = CameraController.Instance.fpvClipping ? "CLIP:ON" : "CLIP:OFF";
+                        CameraController.Instance.SyncCameraPageTexts();
                         CameraController.Instance.SyncSubPageUnpin("CameraClipBtn");
                         CameraController.Instance.LastOpenPage = "cameraclip";
                         break;
@@ -226,26 +315,6 @@ namespace YizziCamModV2.Comps
                         CameraController.Instance.ExtraPage.SetActive(true);
                         CameraController.Instance.SyncExtraPageUnpin();
                         CameraController.Instance.LastOpenPage = "extra";
-                        break;
-                    case "ThemesBtn":
-                        CameraController.Instance.GeneralPage.SetActive(false);
-                        CameraController.Instance.ThemesPage.SetActive(true);
-                        CameraController.Instance.SyncSubPageUnpin("GeneralBtn");
-                        CameraController.Instance.LastOpenPage = "general";
-                        break;
-                    case "ThemesBackButton":
-                        CameraController.Instance.ThemesPage.SetActive(false);
-                        CameraController.Instance.GeneralPage.SetActive(true);
-                        CameraController.Instance.SyncGeneralPageStatusTexts();
-                        CameraController.Instance.SyncSubPageUnpin("GeneralBtn");
-                        break;
-                    case "ThemDefaultBtn":
-                        CameraController.Instance.ApplyTheme("default");
-                        FlashDone();
-                        break;
-                    case "ThemBevelBtn":
-                        CameraController.Instance.ApplyTheme("bevel");
-                        FlashDone();
                         break;
                     case "ProfileBtn":
                         CameraController.Instance.GeneralPage.SetActive(false);
@@ -331,44 +400,16 @@ namespace YizziCamModV2.Comps
                         TabletReport.Instance?.CycleDetailView();
                         break;
                     case "RPHateSpeech":
-                        if (TabletReport.Instance != null && TabletReport.Instance.IsInDetail)
-                        {
-                            FlashDone();
-                            TabletReport.Instance.InvalidateScoreboardCache();
-                            var hsLine = TabletReport.Instance.FindScoreboardLine(TabletReport.Instance.DetailActorNumber);
-                            if (hsLine != null)
-                            {
-                                hsLine.PressButton(true,  GorillaPlayerLineButton.ButtonType.HateSpeech);
-                                hsLine.PressButton(false, GorillaPlayerLineButton.ButtonType.HateSpeech);
-                            }
-                        }
-                        break;
                     case "RPToxicity":
-                        if (TabletReport.Instance != null && TabletReport.Instance.IsInDetail)
-                        {
-                            FlashDone();
-                            TabletReport.Instance.InvalidateScoreboardCache();
-                            var txLine = TabletReport.Instance.FindScoreboardLine(TabletReport.Instance.DetailActorNumber);
-                            if (txLine != null)
-                            {
-                                txLine.PressButton(true,  GorillaPlayerLineButton.ButtonType.Toxicity);
-                                txLine.PressButton(false, GorillaPlayerLineButton.ButtonType.Toxicity);
-                            }
-                        }
-                        break;
                     case "RPCheating":
-                        if (TabletReport.Instance != null && TabletReport.Instance.IsInDetail)
-                        {
-                            FlashDone();
-                            TabletReport.Instance.InvalidateScoreboardCache();
-                            var chLine = TabletReport.Instance.FindScoreboardLine(TabletReport.Instance.DetailActorNumber);
-                            if (chLine != null)
-                            {
-                                chLine.PressButton(true,  GorillaPlayerLineButton.ButtonType.Cheating);
-                                chLine.PressButton(false, GorillaPlayerLineButton.ButtonType.Cheating);
-                            }
-                        }
+                    {
+                        var type = this.name == "RPHateSpeech" ? GorillaPlayerLineButton.ButtonType.HateSpeech
+                                 : this.name == "RPToxicity"   ? GorillaPlayerLineButton.ButtonType.Toxicity
+                                 :                               GorillaPlayerLineButton.ButtonType.Cheating;
+                        if (TabletReport.Instance == null || !TabletReport.Instance.IsInDetail) break;
+                        if (!TabletReport.Instance.ReportDetailPlayer(type)) FlashLabel("FAILED");
                         break;
+                    }
                     case "RPVoiceFocus":
                         if (TabletReport.Instance != null && TabletReport.Instance.IsInDetail)
                             TabletReport.Instance.ToggleVoiceFocus();
@@ -420,27 +461,11 @@ namespace YizziCamModV2.Comps
                         _cc.camDisconnect = !_cc.camDisconnect;
                         UnityEngine.PlayerPrefs.SetInt("YizziCamDis", _cc.camDisconnect ? 1 : 0);
                         UnityEngine.PlayerPrefs.Save();
-                        if (!_cc.camDisconnect)
-                        {
-                            // Turning cam-dis OFF: exit FPV and free-tablet so cameras
-                            // follow the tablet rather than looking like cam-dis is still on.
-                            _cc._fpvFreeTablet = false;
-                            if (_cc.fpv)
-                            {
-                                _cc.fpv = false;
-                                _cc.ResetTabletCamera();
-                                // Make the tablet visible so the user can see where cameras are
-                                foreach (var mr in _cc.meshRenderers) mr.enabled = true;
-                                if (_cc.MainPage != null && !_cc.MainPage.activeSelf)
-                                    _cc.MainPage.SetActive(true);
-                                if (_cc.FakeCameraGO != null && !_cc.FakeCameraGO.activeSelf)
-                                    _cc.FakeCameraGO.SetActive(true);
-                            }
-                        }
-                        if (_cc.GenCamDisText != null)
-                            _cc.GenCamDisText.text = _cc.camDisconnect ? "CAM DIS:ON" : "CAM DIS:OFF";
-                        if (_cc.GenRawRotText != null)
-                            _cc.GenRawRotText.text = _cc.fpvRawRotation ? "RAW ROTATION:ON" : "RAW ROTATION:OFF";
+                        // Turning cam-dis OFF switches to the camera model's own view
+                        // (TPV and Follow Player keep running as they are).
+                        if (!_cc.camDisconnect && !_cc.tpv && !_cc.fp)
+                            _cc.EnterCameraPov();
+                        _cc.SyncGeneralPageStatusTexts();
                         break;
                     }
                     case "GenLockSummonBtn":
@@ -465,19 +490,22 @@ namespace YizziCamModV2.Comps
                         {
                             var ui = CameraController.Instance.GetComponent<UI>();
                             ui.showWatermark = !ui.showWatermark;
-                            if (CameraController.Instance.GenWatermarkText != null)
-                                CameraController.Instance.GenWatermarkText.text = ui.showWatermark ? "WATERMARK:ON" : "WATERMARK:OFF";
+                            CameraController.Instance.SyncGeneralPageStatusTexts();
                         }
+                        break;
+                    case "GenHideCamBtn":
+                        CameraController.Instance.SetHideCameraModelFromFeed(!CameraController.Instance.hideCameraModelFromFeed);
+                        break;
+                    case "WBHatViewBtn":
+                        CameraController.Instance.ToggleFirstPersonCosmetics();
                         break;
                     case "GenRawRotBtn":
                         CameraController.Instance.fpvRawRotation = !CameraController.Instance.fpvRawRotation;
-                        if (CameraController.Instance.GenRawRotText != null)
-                            CameraController.Instance.GenRawRotText.text = CameraController.Instance.fpvRawRotation ? "RAW ROTATION:ON" : "RAW ROTATION:OFF";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
                     case "GenRollLockBtn":
                         CameraController.Instance.fpvRollLock = !CameraController.Instance.fpvRollLock;
-                        if (CameraController.Instance.GenRollLockText != null)
-                            CameraController.Instance.GenRollLockText.text = CameraController.Instance.fpvRollLock ? "ROLL:ON" : "ROLL:OFF";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
                     case "GenSummonBtn":
                         {
@@ -488,7 +516,7 @@ namespace YizziCamModV2.Comps
                             {
                                 InputManager.instance.waitingForCustomBind = true;
                                 if (CameraController.Instance.GenSummonText != null)
-                                    CameraController.Instance.GenSummonText.text = "KEY:PRESS ANY...";
+                                    CameraController.Instance.GenSummonText.text = "KEY:PRESS...";
                             }
                             else
                             {
@@ -501,23 +529,19 @@ namespace YizziCamModV2.Comps
                         break;
                     case "GenFpYMinusBtn":
                         CameraController.Instance.fpvOffsetY = Mathf.Round((CameraController.Instance.fpvOffsetY - 0.01f) * 1000f) / 1000f;
-                        if (CameraController.Instance.GenFpYValueText != null)
-                            CameraController.Instance.GenFpYValueText.text = $"Y:{CameraController.Instance.fpvOffsetY:F2}";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
                     case "GenFpYPlusBtn":
                         CameraController.Instance.fpvOffsetY = Mathf.Round((CameraController.Instance.fpvOffsetY + 0.01f) * 1000f) / 1000f;
-                        if (CameraController.Instance.GenFpYValueText != null)
-                            CameraController.Instance.GenFpYValueText.text = $"Y:{CameraController.Instance.fpvOffsetY:F2}";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
                     case "GenFpZMinusBtn":
                         CameraController.Instance.fpvOffsetZ = Mathf.Round((CameraController.Instance.fpvOffsetZ - 0.01f) * 1000f) / 1000f;
-                        if (CameraController.Instance.GenFpZValueText != null)
-                            CameraController.Instance.GenFpZValueText.text = $"Z:{CameraController.Instance.fpvOffsetZ:F2}";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
                     case "GenFpZPlusBtn":
                         CameraController.Instance.fpvOffsetZ = Mathf.Round((CameraController.Instance.fpvOffsetZ + 0.01f) * 1000f) / 1000f;
-                        if (CameraController.Instance.GenFpZValueText != null)
-                            CameraController.Instance.GenFpZValueText.text = $"Z:{CameraController.Instance.fpvOffsetZ:F2}";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
                     // ── Profile slots (0-3) ───────────────────────────────────────
                     case "ProfSaveBtn0": CameraController.Instance.SaveProfile(0); FlashDone(); break;
@@ -533,36 +557,35 @@ namespace YizziCamModV2.Comps
                     case "ProfDelBtn2":  CameraController.Instance.DeleteProfile(2); FlashLabel("DELETED"); break;
                     case "ProfDelBtn3":  CameraController.Instance.DeleteProfile(3); FlashLabel("DELETED"); break;
 
+                    // Hide head / cosmetics apply only to the camera feed (see CameraController.BeginFeedHide).
                     case "CamHideHeadBtn":
                         CameraController.Instance.fpvHideHead = !CameraController.Instance.fpvHideHead;
-                        CameraController.Instance.ApplyHideHead(CameraController.Instance.fpvHideHead);
-                        if (CameraController.Instance.CamHideHeadText != null)
-                            CameraController.Instance.CamHideHeadText.text = CameraController.Instance.fpvHideHead ? "HEAD:ON" : "HEAD:OFF";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
                     case "CamHideFaceCosBtn":
                         CameraController.Instance.fpvHideFaceCosmetics = !CameraController.Instance.fpvHideFaceCosmetics;
-                        CameraController.Instance.ApplyHideFaceCosmetics(CameraController.Instance.fpvHideFaceCosmetics);
-                        if (CameraController.Instance.CamHideFaceCosText != null)
-                            CameraController.Instance.CamHideFaceCosText.text = CameraController.Instance.fpvHideFaceCosmetics ? "COSM:ON" : "COSM:OFF";
+                        CameraController.Instance.SyncCameraPageTexts();
+                        break;
+                    case "CamHideFaceOnlyBtn":
+                        CameraController.Instance.ToggleHideFaceOnlyCosmetics();
                         break;
                     case "CCToggleBtn":
                         CameraController.Instance.fpvClipping = !CameraController.Instance.fpvClipping;
                         CameraController.Instance.ResetClipState();
-                        if (CameraController.Instance.ClipLagStatusText != null)
-                            CameraController.Instance.ClipLagStatusText.text = CameraController.Instance.fpvClipping ? "CLIP:ON" : "CLIP:OFF";
-                        var toggleLabel = this.GetComponentInChildren<UnityEngine.UI.Text>(true);
-                        if (toggleLabel != null) toggleLabel.text = CameraController.Instance.fpvClipping ? "ON" : "OFF";
+                        CameraController.Instance.SyncCameraPageTexts();
                         break;
+                    case "CSMinusBtn":
+                    case "CSPlusBtn":
+                    {
+                        var cc = CameraController.Instance;
+                        float step = this.name == "CSPlusBtn" ? CameraController.ClipMinSpeedStep : -CameraController.ClipMinSpeedStep;
+                        cc.SetClipMinSpeed(cc.clipMinSpeed + step);
+                        cc.canbeused = true;
+                        break;
+                    }
                     case "CTMinusBtn":
-                        CameraController.Instance.clipTrailAmount = Mathf.Round(Mathf.Clamp(CameraController.Instance.clipTrailAmount - 0.1f, 0.1f, 5.0f) * 10f) / 10f;
-                        if (CameraController.Instance.ClipTrailValueText != null)
-                            CameraController.Instance.ClipTrailValueText.text = CameraController.Instance.clipTrailAmount.ToString("F1");
-                        CameraController.Instance.canbeused = true;
-                        break;
                     case "CTPlusBtn":
-                        CameraController.Instance.clipTrailAmount = Mathf.Round(Mathf.Clamp(CameraController.Instance.clipTrailAmount + 0.1f, 0.1f, 5.0f) * 10f) / 10f;
-                        if (CameraController.Instance.ClipTrailValueText != null)
-                            CameraController.Instance.ClipTrailValueText.text = CameraController.Instance.clipTrailAmount.ToString("F1");
+                        CameraController.Instance.StepClipTrail(this.name == "CTPlusBtn" ? 1 : -1);
                         CameraController.Instance.canbeused = true;
                         break;
                     case "MusicBtn":
@@ -762,25 +785,14 @@ namespace YizziCamModV2.Comps
                             CameraController.Instance.WTRainStatusText.text = "RAIN:ON";
                         break;
                     case "ControlsButton":
-                        if (!CameraController.Instance.openedurl)
-                        {
-                            Application.OpenURL("https://github.com/julievonix/YizziCamModReimagined#controls");
-                            CameraController.Instance.openedurl = true;
-                        }
+                        CameraController.Instance.PressControlsButton();
                         break;
                     case "SmoothingDownButton":
-                        // Range 0.005–0.10, step 0.005.  Higher value = faster (less smooth).
-                        CameraController.Instance.smoothing = Mathf.Round((CameraController.Instance.smoothing - 0.005f) * 1000f) / 1000f;
-                        if (CameraController.Instance.smoothing < 0.005f)
-                            CameraController.Instance.smoothing = 0.10f;
-                        CameraController.Instance.SmoothText.text = CameraController.Instance.smoothing.ToString("F3");
+                        CameraController.Instance.StepSmoothing(-1);
                         CameraController.Instance.canbeused = true;
                         break;
                     case "SmoothingUpButton":
-                        CameraController.Instance.smoothing = Mathf.Round((CameraController.Instance.smoothing + 0.005f) * 1000f) / 1000f;
-                        if (CameraController.Instance.smoothing > 0.10f)
-                            CameraController.Instance.smoothing = 0.005f;
-                        CameraController.Instance.SmoothText.text = CameraController.Instance.smoothing.ToString("F3");
+                        CameraController.Instance.StepSmoothing(1);
                         CameraController.Instance.canbeused = true;
                         break;
                     case "TPVButton":
@@ -846,38 +858,21 @@ namespace YizziCamModV2.Comps
                     case "FlipCamButton":
                     {
                         var cc = CameraController.Instance;
-                        bool wasInAnyMode = cc.fpv || cc.fp || cc.tpv;
-
-                        cc.CMVirtualCamera.enabled = false;
-                        cc.lockSummonActive = false;
-                        cc.fp  = false;
-                        cc.tpv = false;
-                        cc.fpv = false;
-                        cc._fpvFreeTablet = false;
-
-                        if (cc.FakeCameraGO != null)
-                            cc.FakeCameraGO.SetActive(true);
-                        foreach (var mr in cc.meshRenderers) mr.enabled = true;
-                        if (!cc.MainPage.activeSelf) cc.MainPage.SetActive(true);
-
-                        if (wasInAnyMode)
+                        // With cam-dis on and no mode selected the lens tracks the head, which is
+                        // first person in practice — Flip should leave that for the camera's view too.
+                        bool inCamPov = !(cc.fpv || cc.fp || cc.tpv || cc.lockSummonActive)
+                                        && (!cc.camDisconnect || cc.camPov);
+                        if (!inCamPov)
                         {
-                            if (cc.flipped)
-                            {
-                                cc.flipped = false;
-                                cc.ThirdPersonCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
-                                cc.TabletCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
-                            }
-                            cc.SummonForCameraPov();
-                        }
-                        else
-                        {
-                            cc.flipped = !cc.flipped;
-                            cc.ThirdPersonCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
-                            cc.TabletCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
-                            cc.ResetCamPovNudge();
+                            cc.EnterCameraPov();
+                            break;
                         }
 
+                        cc.ReattachCameras();
+                        cc.flipped = !cc.flipped;
+                        cc.ThirdPersonCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
+                        cc.TabletCameraGO.transform.Rotate(0.0f, 180f, 0.0f);
+                        cc.ResetCamPovNudge();
                         cc.ResetClipState();
                         break;
                     }
@@ -904,25 +899,11 @@ namespace YizziCamModV2.Comps
                         CameraController.Instance.canbeused = true;
                         break;
                     case "NearClipDown":
-                        CameraController.Instance.TabletCamera.nearClipPlane -= 0.01f;
-                        if (CameraController.Instance.TabletCamera.nearClipPlane < 0.01)
-                        {
-                            CameraController.Instance.TabletCamera.nearClipPlane = 1f;
-                            CameraController.Instance.ThirdPersonCamera.nearClipPlane = 1f;
-                        }
-                        CameraController.Instance.ThirdPersonCamera.nearClipPlane = CameraController.Instance.TabletCamera.nearClipPlane;
-                        CameraController.Instance.NearClipText.text = CameraController.Instance.TabletCamera.nearClipPlane.ToString();
+                        CameraController.Instance.StepNearClip(-1);
                         CameraController.Instance.canbeused = true;
                         break;
                     case "NearClipUp":
-                        CameraController.Instance.TabletCamera.nearClipPlane += 0.01f;
-                        if (CameraController.Instance.TabletCamera.nearClipPlane > 1.0)
-                        {
-                            CameraController.Instance.TabletCamera.nearClipPlane = 0.01f;
-                            CameraController.Instance.ThirdPersonCamera.nearClipPlane = 0.01f;
-                        }
-                        CameraController.Instance.ThirdPersonCamera.nearClipPlane = CameraController.Instance.TabletCamera.nearClipPlane;
-                        CameraController.Instance.NearClipText.text = CameraController.Instance.TabletCamera.nearClipPlane.ToString();
+                        CameraController.Instance.StepNearClip(1);
                         CameraController.Instance.canbeused = true;
                         break;
                     case "FPButton":
@@ -947,99 +928,37 @@ namespace YizziCamModV2.Comps
                         break;
                     }
                     case "MinDistDownButton":
-                        CameraController.Instance.minDist -= 0.1f;
-                        if (CameraController.Instance.minDist < 1)
-                        {
-                            CameraController.Instance.minDist = 1;
-                        }
-                        CameraController.Instance.MinDistText.text = CameraController.Instance.minDist.ToString();
-                        CameraController.Instance.canbeused = true;
-                        break;
                     case "MinDistUpButton":
-                        CameraController.Instance.minDist += 0.1f;
-                        if (CameraController.Instance.minDist > 10)
-                        {
-                            CameraController.Instance.minDist = 10;
-                        }
-                        CameraController.Instance.MinDistText.text = CameraController.Instance.minDist.ToString();
-                        CameraController.Instance.canbeused = true;
+                    {
+                        var cc = CameraController.Instance;
+                        float step = this.name == "MinDistUpButton" ? 0.5f : -0.5f;
+                        cc.minDist = Mathf.Clamp(Mathf.Round((cc.minDist + step) * 2f) / 2f,
+                            CameraController.FpMinDistMin, CameraController.FpMinDistMax);
+                        cc.SyncMiscPageTexts();
+                        cc.canbeused = true;
                         break;
+                    }
                     case "SpeedUpButton":
-                        CameraController.Instance.fpspeed += 0.01f;
-                        if (CameraController.Instance.fpspeed > 0.1)
-                        {
-                            CameraController.Instance.fpspeed = 0.1f;
-                        }
-                        CameraController.Instance.SpeedText.text = CameraController.Instance.fpspeed.ToString();
-                        CameraController.Instance.canbeused = true;
-                        break;
                     case "SpeedDownButton":
-                        CameraController.Instance.fpspeed -= 0.01f;
-                        if (CameraController.Instance.fpspeed < 0.01)
-                        {
-                            CameraController.Instance.fpspeed = 0.01f;
-                        }
-                        CameraController.Instance.SpeedText.text = CameraController.Instance.fpspeed.ToString();
-                        CameraController.Instance.canbeused = true;
+                    {
+                        var cc = CameraController.Instance;
+                        int level = Mathf.Clamp(cc.FpSpeedLevel + (this.name == "SpeedUpButton" ? 1 : -1), 1, 10);
+                        cc.fpspeed = level / 100f;
+                        cc.SyncMiscPageTexts();
+                        cc.canbeused = true;
                         break;
+                    }
                     case "TPModeDownButton":
-                        if (CameraController.Instance.TPVMode == CameraController.TPVModes.BACK)
-                        {
-                            CameraController.Instance.TPVMode = CameraController.TPVModes.FRONT;
-                        }
-                        else
-                        {
-                            CameraController.Instance.TPVMode = CameraController.TPVModes.BACK;
-                        }
-                        CameraController.Instance.TPText.text = CameraController.Instance.TPVMode.ToString();
-                        break;
                     case "TPModeUpButton":
-                        if (CameraController.Instance.TPVMode == CameraController.TPVModes.BACK)
-                        {
-                            CameraController.Instance.TPVMode = CameraController.TPVModes.FRONT;
-                        }
-                        else
-                        {
-                            CameraController.Instance.TPVMode = CameraController.TPVModes.BACK;
-                        }
-                        CameraController.Instance.TPText.text = CameraController.Instance.TPVMode.ToString();
+                        CameraController.Instance.TPVMode = CameraController.Instance.TPVMode == CameraController.TPVModes.BACK
+                            ? CameraController.TPVModes.FRONT
+                            : CameraController.TPVModes.BACK;
+                        CameraController.Instance.SyncMiscPageTexts();
                         break;
                     case "TPRotButton":
-                        CameraController.Instance.followheadrot = !CameraController.Instance.followheadrot;
-                        CameraController.Instance.TPRotText.text = CameraController.Instance.followheadrot.ToString().ToUpper();
-                        break;
                     case "TPRotButton1":
                         CameraController.Instance.followheadrot = !CameraController.Instance.followheadrot;
-                        CameraController.Instance.TPRotText.text = CameraController.Instance.followheadrot.ToString().ToUpper();
-                        break;
-                    case "GreenScreenButton":
-                        CameraController.Instance.ColorScreenGO.active = !CameraController.Instance.ColorScreenGO.active;
-                        if (CameraController.Instance.ColorScreenGO.active)
-                        {
-                            CameraController.Instance.ColorScreenText.text = "(ENABLED)";
-                        }
-                        else
-                        {
-                            CameraController.Instance.ColorScreenText.text = "(DISABLED)";
-                        }
-                        break;
-                    case "RedButton":
-                        foreach (Material mat in CameraController.Instance.ScreenMats)
-                        {
-                            mat.color = Color.red;
-                        }
-                        break;
-                    case "GreenButton":
-                        foreach (Material mat in CameraController.Instance.ScreenMats)
-                        {
-                            mat.color = Color.green;
-                        }
-                        break;
-                    case "BlueButton":
-                        foreach (Material mat in CameraController.Instance.ScreenMats)
-                        {
-                            mat.color = Color.blue;
-                        }
+                        CameraController.Instance.SyncMiscPageTexts();
                         break;
                     default:
                         if (this.name.StartsWith("RPPlayerBtn_"))

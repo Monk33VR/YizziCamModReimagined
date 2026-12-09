@@ -83,7 +83,7 @@ namespace YizziCamModV2.Comps
                 cc.fpv = viewMode == 0;
                 cc.fp = viewMode == 1;
                 cc.tpv = viewMode == 2;
-                cc.smoothing = smoothing;
+                cc.smoothing = CameraController.NormalizeSmoothing(smoothing);
                 cc.fpvRawRotation = fpvRawRotation;
                 cc.fpvClipping = fpvClipping;
                 cc.TabletCamera.fieldOfView = fov;
@@ -92,8 +92,9 @@ namespace YizziCamModV2.Comps
                 cc.ThirdPersonCamera.nearClipPlane = nearClip;
 
                 if (cc.FovText != null) cc.FovText.text = fov.ToString("F0");
-                if (cc.SmoothText != null) cc.SmoothText.text = smoothing.ToString("F2");
-                if (cc.NearClipText != null) cc.NearClipText.text = nearClip.ToString("F2");
+                if (cc.SmoothText != null) cc.SmoothText.text = cc.SmoothingLabel();
+                cc.SyncCameraPageTexts();
+                if (cc.NearClipText != null) cc.NearClipText.text = CameraController.FormatNearClip(nearClip);
 
                 // Apply saved name tag settings (NameTagManager may not be ready yet — it applies them itself via Start)
                 var ntm = NameTagManager.Instance;

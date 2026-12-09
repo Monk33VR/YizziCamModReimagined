@@ -5,7 +5,7 @@ namespace YizziCamModV2
 {
     public static class Settings
     {
-        private static string FilePath => Path.Combine(Paths.ConfigPath, "YizziCamMod.cfg");
+        private static string FilePath => ModPaths.File("YizziCamMod.cfg");
 
         public static void Save(int viewMode, float fov, bool watermark, float smoothing,
             int timePreset, bool rain, float nearClip, int summonInputMode, bool fpvRawRotation,

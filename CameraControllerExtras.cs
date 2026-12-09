@@ -1,0 +1,1063 @@
+using System;
+using System.Collections.Generic;
+using TMPro;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.UI;
+using GorillaNetworking;
+using YizziCamModV2.Comps;
+using Player = GorillaLocomotion.GTPlayer;
+
+namespace YizziCamModV2
+{
+    public partial class CameraController
+    {
+        // ── Smoothing ─────────────────────────────────────────────────────────────
+        // `smoothing` is a level 0..10 in steps of 0.5: 0 = off, each level adds 25 ms of
+        // rotation lag. Older configs stored a per-frame lerp factor (0.005..0.10);
+        // NormalizeSmoothing converts those to the level with the same feel.
+        public const int SmoothingMaxLevel = 10;
+        public const float SmoothingStep = 0.5f;
+        const float SmoothingSecondsPerLevel = 0.025f;
+
+        static float RoundSmoothing(float v) => Mathf.Round(v / SmoothingStep) * SmoothingStep;
+
+        public static float NormalizeSmoothing(float v)
+        {
+            if (float.IsNaN(v) || v <= 0f) return 0f;
+            if (v < 0.3f)
+            {
+                float tau = -1f / (90f * Mathf.Log(1f - Mathf.Clamp(v, 0.0001f, 0.99f)));
+                return Mathf.Clamp(RoundSmoothing(tau / SmoothingSecondsPerLevel), SmoothingStep, SmoothingMaxLevel);
+            }
+            return Mathf.Clamp(RoundSmoothing(v), 0f, SmoothingMaxLevel);
+        }
+
+        public string SmoothingLabel() => smoothing <= 0f
+            ? "OFF"
+            : smoothing.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+
+        public void StepSmoothing(int dir)
+        {
+            smoothing = Mathf.Clamp(RoundSmoothing(smoothing) + dir * SmoothingStep, 0f, SmoothingMaxLevel);
+            if (SmoothText != null) SmoothText.text = SmoothingLabel();
+        }
+
+        bool RotationIsRaw => fpvRawRotation || smoothing <= 0f;
+
+        /// <summary>
+        /// Advances the shared smoothed head rotation once per frame and returns it.
+        /// Every head-pinned camera (FPV, cam-dis, settings preview) reads this, so they
+        /// all follow the head identically.
+        /// </summary>
+        Quaternion StepSmoothedRot(Quaternion target)
+        {
+            if (RotationIsRaw)
+            {
+                _fpvSmoothedRot   = target;
+                _fpvSmoothedInit  = true;
+                _fpvSmoothedFrame = Time.frameCount;
+                return target;
+            }
+            if (Time.frameCount != _fpvSmoothedFrame)
+            {
+                // A stale accumulator (not stepped for a few frames) would swing in from an
+                // old orientation, so snap instead.
+                bool stale = !_fpvSmoothedInit || Time.frameCount - _fpvSmoothedFrame > 2;
+                _fpvSmoothedFrame = Time.frameCount;
+                if (stale)
+                {
+                    _fpvSmoothedRot  = target;
+                    _fpvSmoothedInit = true;
+                }
+                else
+                {
+                    float tau = smoothing * SmoothingSecondsPerLevel;
+                    float t   = 1f - Mathf.Exp(-Time.deltaTime / tau);
+                    _fpvSmoothedRot = Quaternion.Slerp(_fpvSmoothedRot, target, t);
+                }
+            }
+            return _fpvSmoothedRot;
+        }
+
+        Quaternion ApplyRollLock(Quaternion rot)
+        {
+            if (!fpvRollLock) return rot;
+            var fwd = rot * Vector3.forward;
+            return fwd.sqrMagnitude > 0.001f ? Quaternion.LookRotation(fwd, Vector3.up) : rot;
+        }
+
+        // ── Rig clipping ──────────────────────────────────────────────────────────
+        /// <summary>Rig clipping only engages while the player moves at least this fast (m/s). 0 = any speed.</summary>
+        public float clipMinSpeed = 0f;
+        public const float ClipMinSpeedMax = 10f;
+        public const float ClipMinSpeedStep = 0.5f;
+
+        // Trail: fine 0.1 steps up to 2, then 0.5 steps up to 10.
+        public const float ClipTrailMin = 0.1f, ClipTrailMax = 10f, ClipTrailFineLimit = 2f;
+
+        public void StepClipTrail(int dir)
+        {
+            float v = clipTrailAmount;
+            bool coarse = dir > 0 ? v >= ClipTrailFineLimit - 0.001f : v > ClipTrailFineLimit + 0.001f;
+            v += dir * (coarse ? 0.5f : 0.1f);
+            clipTrailAmount = Mathf.Clamp(Mathf.Round(v * 10f) / 10f, ClipTrailMin, ClipTrailMax);
+            SyncCameraPageTexts();
+        }
+        Text _clipSpeedText;
+
+        public void SetClipMinSpeed(float v)
+        {
+            clipMinSpeed = Mathf.Clamp(Mathf.Round(v / ClipMinSpeedStep) * ClipMinSpeedStep, 0f, ClipMinSpeedMax);
+            PlayerPrefs.SetFloat("YizziClipMinSpeed", clipMinSpeed);
+            SyncCameraPageTexts();
+        }
+
+        // Clipping only runs while a hand touches a surface, and by then the body has
+        // already been stopped, so the speed check uses the peak speed from just before
+        // contact (latched for the whole touch) as well as the current speed.
+        float _clipPeakSpeed, _clipPeakTime;
+        bool  _clipPrevContact, _clipSpeedLatched;
+        const float ClipPeakHoldSeconds = 0.3f;
+
+        static bool HandsTouching(Player p) => p != null && (p.LeftHand.wasColliding || p.RightHand.wasColliding);
+
+        void UpdateClipSpeedTracking()
+        {
+            var p = Player.Instance;
+            if (p == null) return;
+            float speed = p.AveragedVelocity.magnitude;
+            float now   = Time.time;
+            if (speed >= _clipPeakSpeed || now - _clipPeakTime > ClipPeakHoldSeconds)
+            {
+                _clipPeakSpeed = speed;
+                _clipPeakTime  = now;
+            }
+            bool contact = HandsTouching(p);
+            if (!contact)                 _clipSpeedLatched = false;
+            else if (!_clipPrevContact)   _clipSpeedLatched = _clipPeakSpeed >= clipMinSpeed;
+            else if (speed >= clipMinSpeed) _clipSpeedLatched = true;
+            _clipPrevContact = contact;
+        }
+
+        bool ClipSpeedAllows => clipMinSpeed <= 0f || _clipSpeedLatched;
+
+        Vector3 ClippedLensPos(Vector3 pos)
+        {
+            if (!fpvClipping) return pos;
+            if (!_clipInitialized) { _clipCurrentPos = pos; _clipVelocity = Vector3.zero; _clipInitialized = true; }
+
+            if (Time.frameCount != _clipFrame)
+            {
+                _clipFrame = Time.frameCount;
+                if (HandsTouching(Player.Instance) && ClipSpeedAllows)
+                {
+                    float smoothTime = 0.05f * (Time.deltaTime * 26.75f) * clipTrailAmount;
+                    _clipCurrentPos = Vector3.SmoothDamp(_clipCurrentPos, pos, ref _clipVelocity, smoothTime);
+                }
+                else
+                {
+                    _clipCurrentPos = pos;
+                    _clipVelocity = Vector3.zero;
+                }
+            }
+            return _clipCurrentPos;
+        }
+
+        // ── Camera POV mode ───────────────────────────────────────────────────────
+        /// <summary>
+        /// True when the user explicitly chose the camera model's own view (Flip button,
+        /// or turning Camera Disconnect off). Suppresses cam-dis head tracking.
+        /// </summary>
+        public bool camPov;
+
+        /// <summary>Cam-dis is driving the lens from the head (not TPV, Follow Player or camera POV).</summary>
+        bool CamDisHeadTracking => camDisconnect && !tpv && !fp && !camPov;
+
+        public void ReattachCameras()
+        {
+            if (TabletCameraGO != null && TabletCameraGO.transform.parent != CameraTablet.transform)
+                TabletCameraGO.transform.SetParent(CameraTablet.transform, false);
+            if (ThirdPersonCameraGO != null && ThirdPersonCameraGO.transform.parent != CameraTablet.transform)
+                ThirdPersonCameraGO.transform.SetParent(CameraTablet.transform, false);
+            _fpvLsDetached = false;
+        }
+
+        bool AnyTabletPageActive()
+        {
+            GameObject[] pages = { MainPage, MiscPage, ExtraPage, WardrobePage, WeatherTimePage, CameraClipPage,
+                                   GeneralPage, ThemesPage, ReportPage, MusicPage, PinSelectorPage, ProfilePage, NameTagsPage };
+            foreach (var p in pages)
+                if (p != null && p.activeSelf) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Switches the feed to the camera model's own lens: leaves FPV/TPV/Follow Player,
+        /// re-attaches the lenses to the tablet and puts the tablet in front of the player.
+        /// </summary>
+        public void EnterCameraPov()
+        {
+            CMVirtualCamera.enabled = false;
+            lockSummonActive  = false;
+            fp                = false;
+            tpv               = false;
+            fpv               = false;
+            _fpvFreeTablet    = false;
+            _tabletExiled     = false;
+            _camDisTpvEntered = false;
+            flipped           = false;
+            camPov            = true;
+
+            ReattachCameras();
+
+            if (FakeCameraGO != null) FakeCameraGO.SetActive(true);
+            foreach (var mr in meshRenderers) mr.enabled = true;
+            ShowButtonRenderers();
+            if (!AnyTabletPageActive()) MainPage.SetActive(true);
+
+            if (CameraTablet.transform.parent == null)
+                SummonForCameraPov();
+            else
+                ResetTabletCamera();
+            ResetClipState();
+        }
+
+        // ── Follow Player ─────────────────────────────────────────────────────────
+        Vector3 _fpFollowVel;
+        public const float FpMinDistMin = 0.5f, FpMinDistMax = 10f;
+
+        /// <summary>Follow speed level 1..10 (stored in fpspeed as 0.01..0.10 for old configs).</summary>
+        public int FpSpeedLevel => Mathf.Clamp(Mathf.RoundToInt(fpspeed * 100f), 1, 10);
+
+        void UpdateFollowPlayer()
+        {
+            if (_fpvLsDetached) ReattachCameras();
+            TabletCameraGO.transform.localPosition      = tabletCamOrigLocalPos;
+            ThirdPersonCameraGO.transform.localPosition = tpCamOrigLocalPos;
+            if (!flipped)
+            {
+                flipped = true;
+                TabletCameraGO.transform.localRotation      = tabletCamDefaultLocalRot * Quaternion.Euler(0f, 180f, 0f);
+                ThirdPersonCameraGO.transform.localRotation = tpCamDefaultLocalRot * Quaternion.Euler(0f, 180f, 0f);
+            }
+
+            // Held in a hand: the hand moves the camera; only keep facing the player.
+            bool free = CameraTablet.transform.parent == null;
+            Vector3 target = CameraFollower.transform.position;
+            Vector3 pos    = CameraTablet.transform.position;
+            float dt = Time.deltaTime;
+
+            if (free)
+            {
+                Vector3 away = pos - target;
+                dist = away.magnitude;
+                if (dist > minDist && dist > 0.0001f)
+                {
+                    // Glide toward the point minDist away from the player; higher speed = shorter glide.
+                    float t01 = (FpSpeedLevel - 1) / 9f;
+                    float smoothTime = Mathf.Lerp(1.2f, 0.15f, t01);
+                    Vector3 goal = target + away / dist * minDist;
+                    CameraTablet.transform.position = Vector3.SmoothDamp(pos, goal, ref _fpFollowVel, smoothTime, Mathf.Infinity, dt);
+                }
+                else
+                {
+                    _fpFollowVel = Vector3.Lerp(_fpFollowVel, Vector3.zero, 1f - Mathf.Exp(-dt * 8f));
+                    CameraTablet.transform.position += _fpFollowVel * dt;
+                }
+            }
+
+            Vector3 look = CameraTablet.transform.position - target;
+            if (look.sqrMagnitude > 0.0001f)
+            {
+                var want = Quaternion.LookRotation(look);
+                CameraTablet.transform.rotation = free
+                    ? Quaternion.Slerp(CameraTablet.transform.rotation, want, 1f - Mathf.Exp(-dt * 10f))
+                    : want;
+            }
+        }
+
+        public void SyncMiscPageTexts()
+        {
+            if (MinDistText != null) MinDistText.text = minDist.ToString("F1") + "M";
+            if (SpeedText   != null) SpeedText.text   = FpSpeedLevel.ToString();
+            if (TPText      != null) TPText.text      = TPVMode.ToString();
+            if (TPRotText   != null) TPRotText.text   = followheadrot ? "ON" : "OFF";
+        }
+
+        // ── Camera-feed-only hiding ───────────────────────────────────────────────
+        // Head / face cosmetics / the camera model are hidden only while one of OUR
+        // cameras renders (recording, tablet screen, settings preview) and restored right
+        // after, so the VR view and mirrors always see the real thing.
+        public bool hideCameraModelFromFeed;
+        public Text GenHideCamText;
+
+        /// <summary>Hide only the Face-slot cosmetic (glasses, masks…) from first-person feeds.</summary>
+        public bool fpvHideFaceOnlyCosmetics;
+        public Text CamHideFaceOnlyText;
+
+        public void ToggleHideFaceOnlyCosmetics()
+        {
+            fpvHideFaceOnlyCosmetics = !fpvHideFaceOnlyCosmetics;
+            PlayerPrefs.SetInt("YizziHideFaceOnlyCosm", fpvHideFaceOnlyCosmetics ? 1 : 0);
+            PlayerPrefs.Save();
+            SyncCameraPageTexts();
+        }
+
+        readonly List<Renderer> _feedHiddenRenderers = new List<Renderer>();
+        readonly List<Canvas>   _feedHiddenCanvases  = new List<Canvas>();
+        readonly List<Renderer> _feedShownRenderers  = new List<Renderer>();
+        readonly List<KeyValuePair<Transform, Vector3>> _feedZeroedBones = new List<KeyValuePair<Transform, Vector3>>();
+        readonly List<Renderer> _feedForcedOff = new List<Renderer>();
+        readonly List<Renderer> _feedForcedOn  = new List<Renderer>();
+        bool _feedHideActive;
+
+        // Headless bodies we enabled (kept invisible except for first-person feed cameras),
+        // with their original updateWhenOffscreen so they're skinned even while hidden.
+        readonly Dictionary<SkinnedMeshRenderer, bool> _feedPreparedNoHeadOffscreen = new Dictionary<SkinnedMeshRenderer, bool>();
+        readonly Dictionary<SkinnedMeshRenderer, List<GameObject>> _feedPreparedNoHeadBones = new Dictionary<SkinnedMeshRenderer, List<GameObject>>();
+        readonly Dictionary<SkinnedMeshRenderer, Material[]> _feedPreparedNoHeadMaterials = new Dictionary<SkinnedMeshRenderer, Material[]>();
+        readonly HashSet<SkinnedMeshRenderer> _feedPreparedNoHead = new HashSet<SkinnedMeshRenderer>();
+        readonly List<SkinnedMeshRenderer> _feedNoHeadBuf = new List<SkinnedMeshRenderer>();
+
+        void UpdateFeedHeadlessBodies()
+        {
+            var offline = GorillaTagger.Instance != null ? GorillaTagger.Instance.offlineVRRig : null;
+            var online  = GetOnlineLocalVRRig();
+            PrepareHeadless(offline);
+            if (online != null && !ReferenceEquals(online, offline)) PrepareHeadless(online);
+        }
+
+        void PrepareHeadless(VRRig rig)
+        {
+            if (rig == null || rig.bodyRenderer == null) return;
+            EnsureBodyRendererReflection();
+            var bodyDefault = _brBodyDefault?.GetValue(rig.bodyRenderer) as SkinnedMeshRenderer;
+            var bodyNoHead  = _brBodyNoHead?.GetValue(rig.bodyRenderer)  as SkinnedMeshRenderer;
+            if (bodyDefault == null || bodyNoHead == null) return;
+
+            bool prepared = _feedPreparedNoHead.Contains(bodyNoHead);
+            if (fpvHideHead && bodyDefault.enabled)
+            {
+                if (prepared)
+                {
+                    SyncHeadlessMaterials(bodyDefault, bodyNoHead);
+                    return;
+                }
+                if (bodyNoHead.enabled) return;
+                _feedPreparedNoHeadMaterials[bodyNoHead] = bodyNoHead.sharedMaterials;
+                SyncHeadlessMaterials(bodyDefault, bodyNoHead);
+                _feedPreparedNoHeadOffscreen[bodyNoHead] = bodyNoHead.updateWhenOffscreen;
+                _feedPreparedNoHead.Add(bodyNoHead);
+                bodyNoHead.forceRenderingOff   = true;
+                bodyNoHead.updateWhenOffscreen = true;
+                bodyNoHead.enabled             = true;
+                // Mirrors GorillaBodyRenderer.SetBodyEnabled, which also activates the bones.
+                var activated = new List<GameObject>();
+                foreach (var bone in bodyNoHead.bones)
+                    if (bone != null && !bone.gameObject.activeSelf)
+                    {
+                        bone.gameObject.SetActive(true);
+                        activated.Add(bone.gameObject);
+                    }
+                _feedPreparedNoHeadBones[bodyNoHead] = activated;
+            }
+            else if (prepared)
+            {
+                // Hide head turned off, or the game switched bodies itself (then the
+                // headless body is the game's again and must stay enabled).
+                ReleaseHeadless(bodyNoHead, disable: bodyDefault.enabled);
+            }
+        }
+
+        // Costume skins (fur etc.) are applied to the default body only, and the game leaves the
+        // headless body on the plain skin unless the costume allows headless — so mirror them.
+        readonly List<Material> _headlessMatBufA = new List<Material>();
+        readonly List<Material> _headlessMatBufB = new List<Material>();
+
+        void SyncHeadlessMaterials(SkinnedMeshRenderer bodyDefault, SkinnedMeshRenderer bodyNoHead)
+        {
+            bodyDefault.GetSharedMaterials(_headlessMatBufA);
+            bodyNoHead.GetSharedMaterials(_headlessMatBufB);
+            bool same = _headlessMatBufA.Count == _headlessMatBufB.Count;
+            for (int i = 0; same && i < _headlessMatBufA.Count; i++)
+                same = _headlessMatBufA[i] == _headlessMatBufB[i];
+            if (!same) bodyNoHead.sharedMaterials = _headlessMatBufA.ToArray();
+        }
+
+        void ReleaseHeadless(SkinnedMeshRenderer bodyNoHead, bool disable)
+        {
+            if (bodyNoHead == null) return;
+            bodyNoHead.forceRenderingOff = false;
+            if (_feedPreparedNoHeadOffscreen.TryGetValue(bodyNoHead, out bool offscreen))
+                bodyNoHead.updateWhenOffscreen = offscreen;
+            if (_feedPreparedNoHeadBones.TryGetValue(bodyNoHead, out var bones))
+            {
+                if (disable)
+                    foreach (var go in bones)
+                        if (go != null) go.SetActive(false);
+                _feedPreparedNoHeadBones.Remove(bodyNoHead);
+            }
+            // If the game switched to the headless body itself it has already set its materials.
+            if (_feedPreparedNoHeadMaterials.TryGetValue(bodyNoHead, out var mats))
+            {
+                if (disable) bodyNoHead.sharedMaterials = mats;
+                _feedPreparedNoHeadMaterials.Remove(bodyNoHead);
+            }
+            if (disable) bodyNoHead.enabled = false;
+            _feedPreparedNoHead.Remove(bodyNoHead);
+            _feedPreparedNoHeadOffscreen.Remove(bodyNoHead);
+        }
+
+        void ReleaseAllHeadless()
+        {
+            _feedNoHeadBuf.Clear();
+            _feedNoHeadBuf.AddRange(_feedPreparedNoHead);
+            foreach (var b in _feedNoHeadBuf) ReleaseHeadless(b, disable: true);
+        }
+
+        readonly List<Renderer> _tabletRenderBuf = new List<Renderer>();
+        readonly List<Canvas>   _tabletCanvasBuf = new List<Canvas>();
+        readonly List<Renderer> _rigRenderBuf    = new List<Renderer>();
+
+        bool IsFeedCamera(Camera cam) =>
+            cam != null && (cam == ThirdPersonCamera || cam == TabletCamera || (_ccPreviewCam != null && cam == _ccPreviewCam));
+
+        /// <summary>The lens sits at the player's head (head/cosmetics would block the view).</summary>
+        bool FeedIsFirstPerson(Camera cam) => cam == _ccPreviewCam || fpv || CamDisHeadTracking;
+
+        void FeedBeginCameraRendering(ScriptableRenderContext ctx, Camera cam)
+        {
+            if (!init || !IsFeedCamera(cam)) return;
+            if (cam == _ccPreviewCam) PinSettingsPreview();
+            BeginFeedHide(cam);
+        }
+
+        void FeedEndCameraRendering(ScriptableRenderContext ctx, Camera cam)
+        {
+            if (IsFeedCamera(cam)) EndFeedHide();
+        }
+
+        void FeedPreCull(Camera cam)
+        {
+            if (!init || !IsFeedCamera(cam)) return;
+            if (cam == _ccPreviewCam) PinSettingsPreview();
+            BeginFeedHide(cam);
+        }
+
+        void FeedPostRender(Camera cam)
+        {
+            if (IsFeedCamera(cam)) EndFeedHide();
+        }
+
+        void FeedHide(Renderer r)
+        {
+            if (r is SkinnedMeshRenderer)
+            {
+                if (r.enabled && !r.forceRenderingOff)
+                {
+                    r.forceRenderingOff = true;
+                    _feedForcedOff.Add(r);
+                }
+                return;
+            }
+            if (r != null && r.enabled)
+            {
+                r.enabled = false;
+                _feedHiddenRenderers.Add(r);
+            }
+        }
+
+        void BeginFeedHide(Camera cam)
+        {
+            if (_feedHideActive) EndFeedHide();
+            bool hideRig = (fpvHideHead || fpvHideFaceCosmetics || fpvHideFaceOnlyCosmetics) && FeedIsFirstPerson(cam);
+            if (!hideRig && !hideCameraModelFromFeed) return;
+            _feedHideActive = true;
+            try
+            {
+                if (hideRig)
+                {
+                    var offline = GorillaTagger.Instance != null ? GorillaTagger.Instance.offlineVRRig : null;
+                    HideRigForFeed(offline);
+                    var online = GetOnlineLocalVRRig();
+                    if (online != null && !ReferenceEquals(online, offline)) HideRigForFeed(online);
+                }
+                if (hideCameraModelFromFeed) HideTabletForFeed();
+            }
+            catch { }
+        }
+
+        void EndFeedHide()
+        {
+            if (!_feedHideActive) return;
+            _feedHideActive = false;
+            foreach (var r in _feedHiddenRenderers) if (r != null) r.enabled = true;
+            foreach (var c in _feedHiddenCanvases)  if (c != null) c.enabled = true;
+            foreach (var r in _feedShownRenderers)  if (r != null) r.enabled = false;
+            foreach (var kv in _feedZeroedBones)    if (kv.Key != null) kv.Key.localScale = kv.Value;
+            foreach (var r in _feedForcedOff)       if (r != null) r.forceRenderingOff = false;
+            foreach (var r in _feedForcedOn)        if (r != null) r.forceRenderingOff = true;
+            _feedForcedOff.Clear();
+            _feedForcedOn.Clear();
+            _feedHiddenRenderers.Clear();
+            _feedHiddenCanvases.Clear();
+            _feedShownRenderers.Clear();
+            _feedZeroedBones.Clear();
+        }
+
+        void HideRigForFeed(VRRig rig)
+        {
+            if (rig == null) return;
+            if (fpvHideHead)
+            {
+                bool headless = false;
+                var br = rig.bodyRenderer;
+                if (br != null)
+                {
+                    EnsureBodyRendererReflection();
+                    var bodyDefault  = _brBodyDefault?.GetValue(br)  as SkinnedMeshRenderer;
+                    var bodyNoHead   = _brBodyNoHead?.GetValue(br)   as SkinnedMeshRenderer;
+                    var faceRenderer = _brFaceRenderer?.GetValue(br) as MeshRenderer;
+                    if (bodyDefault != null && bodyNoHead != null)
+                    {
+                        // Skinned meshes ignore `enabled` toggled mid-frame, so the headless body
+                        // is pre-enabled by UpdateFeedHeadlessBodies and swapped with forceRenderingOff.
+                        if (bodyDefault.enabled && _feedPreparedNoHead.Contains(bodyNoHead))
+                        {
+                            if (!bodyDefault.forceRenderingOff)
+                            {
+                                bodyDefault.forceRenderingOff = true;
+                                _feedForcedOff.Add(bodyDefault);
+                            }
+                            if (bodyNoHead.forceRenderingOff)
+                            {
+                                bodyNoHead.forceRenderingOff = false;
+                                _feedForcedOn.Add(bodyNoHead);
+                            }
+                            headless = true;
+                        }
+                        else if (!bodyDefault.enabled)
+                            headless = true; // the game already shows another body (e.g. a headless cosmetic)
+                    }
+                    FeedHide(faceRenderer);
+                }
+                if (!headless)
+                {
+                    var bone = FindHeadBone(rig);
+                    if (bone != null && bone.localScale != Vector3.zero)
+                    {
+                        _feedZeroedBones.Add(new KeyValuePair<Transform, Vector3>(bone, bone.localScale));
+                        bone.localScale = Vector3.zero;
+                    }
+                }
+                // The head's own meshes only — cosmetics are separate toggles.
+                FeedHide(rig.faceSkin);
+                if (rig.headMesh != null)
+                {
+                    _rigRenderBuf.Clear();
+                    rig.headMesh.GetComponents(_rigRenderBuf);
+                    foreach (var r in _rigRenderBuf) FeedHide(r);
+                }
+            }
+            if (fpvHideFaceOnlyCosmetics && !fpvHideFaceCosmetics)
+                HideCosmeticSlotForFeed(rig, CosmeticsController.CosmeticSlots.Face);
+            if (fpvHideFaceCosmetics)
+            {
+                if (rig.headMesh != null)
+                {
+                    _rigRenderBuf.Clear();
+                    rig.headMesh.GetComponentsInChildren(false, _rigRenderBuf);
+                    foreach (var r in _rigRenderBuf)
+                        if (r.gameObject != rig.headMesh && r != rig.faceSkin) FeedHide(r);
+                }
+                var headBone = FindHeadBone(rig);
+                if (rig.activeCosmetics != null)
+                {
+                    foreach (var co in rig.activeCosmetics)
+                    {
+                        if (co == null || !co.activeInHierarchy) continue;
+                        bool onHead = (rig.headMesh != null && co.transform.IsChildOf(rig.headMesh.transform))
+                                   || (headBone != null && co.transform.IsChildOf(headBone));
+                        if (!onHead) continue;
+                        _rigRenderBuf.Clear();
+                        co.GetComponentsInChildren(false, _rigRenderBuf);
+                        foreach (var r in _rigRenderBuf) FeedHide(r);
+                    }
+                }
+            }
+        }
+
+        void HideCosmeticSlotForFeed(VRRig rig, CosmeticsController.CosmeticSlots slot)
+        {
+            var items = rig.cosmeticSet?.items;
+            int i = (int)slot;
+            if (items == null || i >= items.Length || rig.cosmeticsObjectRegistry == null) return;
+            CosmeticItemInstance inst;
+            try { inst = rig.cosmeticsObjectRegistry.Cosmetic(items[i].itemName); }
+            catch { return; }
+            if (inst?.allRenderers == null) return;
+            foreach (var r in inst.allRenderers)
+                if (r != null && r.gameObject.activeInHierarchy) FeedHide(r);
+        }
+
+        void HideTabletForFeed()
+        {
+            if (CameraTablet == null) return;
+            // Collected fresh every render: a page opened this frame must be hidden this frame.
+            CameraTablet.GetComponentsInChildren(false, _tabletRenderBuf);
+            foreach (var r in _tabletRenderBuf) FeedHide(r);
+
+            if (_feedCanvasLayerActive) return;
+            // Fallback when the canvases couldn't be moved to the hidden layer.
+            CameraTablet.GetComponentsInChildren(false, _tabletCanvasBuf);
+            foreach (var c in _tabletCanvasBuf)
+            {
+                if (c != null && c.enabled)
+                {
+                    c.enabled = false;
+                    _feedHiddenCanvases.Add(c);
+                }
+            }
+        }
+
+        // World-space UI is batched once per frame, so disabling a Canvas inside a camera's
+        // render callback doesn't remove it from that camera. Instead the tablet's canvases
+        // go on the game's LCKHide layer (made for "VR view only, not recordings") and that
+        // layer is dropped from our feed cameras' culling masks.
+        const int FeedHideLayer = 17; // UnityLayer.LCKHide
+        readonly Dictionary<GameObject, int> _feedLayerMoved = new Dictionary<GameObject, int>();
+        readonly HashSet<Camera> _feedMaskRemoved = new HashSet<Camera>();
+        readonly List<Transform> _feedTfBuf = new List<Transform>();
+        bool _feedCanvasLayerActive;
+
+        bool MainCameraRendersFeedHideLayer()
+        {
+            Camera main = null;
+            var gt = GorillaTagger.Instance;
+            if (gt != null && gt.mainCamera != null) main = gt.mainCamera.GetComponentInChildren<Camera>();
+            if (main == null) main = Camera.main;
+            return main != null && (main.cullingMask & (1 << FeedHideLayer)) != 0;
+        }
+
+        void UpdateFeedHiddenCanvases()
+        {
+            bool want = hideCameraModelFromFeed && CameraTablet != null && MainCameraRendersFeedHideLayer();
+            if (!want)
+            {
+                if (_feedCanvasLayerActive) RestoreFeedCanvasLayers();
+                return;
+            }
+            _feedCanvasLayerActive = true;
+
+            // Includes inactive pages, so a page is already on the hidden layer before it opens.
+            CameraTablet.GetComponentsInChildren(true, _tabletCanvasBuf);
+            foreach (var c in _tabletCanvasBuf)
+            {
+                if (c == null || c.gameObject.layer == FeedHideLayer) continue;
+                c.GetComponentsInChildren(true, _feedTfBuf);
+                foreach (var t in _feedTfBuf)
+                {
+                    var go = t.gameObject;
+                    // Button colliders must stay on their own layer to stay pressable.
+                    if (go.layer == FeedHideLayer || go.GetComponent<Collider>() != null) continue;
+                    _feedLayerMoved[go] = go.layer;
+                    go.layer = FeedHideLayer;
+                }
+            }
+
+            ExcludeFeedHideLayer(ThirdPersonCamera);
+            ExcludeFeedHideLayer(TabletCamera);
+            ExcludeFeedHideLayer(_ccPreviewCam);
+        }
+
+        void ExcludeFeedHideLayer(Camera cam)
+        {
+            if (cam == null || (cam.cullingMask & (1 << FeedHideLayer)) == 0) return;
+            cam.cullingMask &= ~(1 << FeedHideLayer);
+            _feedMaskRemoved.Add(cam);
+        }
+
+        void RestoreFeedCanvasLayers()
+        {
+            _feedCanvasLayerActive = false;
+            foreach (var kv in _feedLayerMoved)
+                if (kv.Key != null) kv.Key.layer = kv.Value;
+            _feedLayerMoved.Clear();
+            foreach (var cam in _feedMaskRemoved)
+                if (cam != null) cam.cullingMask |= 1 << FeedHideLayer;
+            _feedMaskRemoved.Clear();
+        }
+
+        public void SetHideCameraModelFromFeed(bool hide)
+        {
+            hideCameraModelFromFeed = hide;
+            PlayerPrefs.SetInt("YizziHideCamModel", hide ? 1 : 0);
+            PlayerPrefs.Save();
+            if (!hide && _feedCanvasLayerActive) RestoreFeedCanvasLayers();
+            SyncGeneralPageStatusTexts();
+        }
+
+        // ── Camera Settings preview (always first person) ─────────────────────────
+        Camera        _ccPreviewCam;
+        RenderTexture _ccPreviewRT;
+
+        void CreateSettingsPreview(GameObject page, Vector3 localPos, float width, float height)
+        {
+            try
+            {
+                _ccPreviewRT = new RenderTexture(448, Mathf.RoundToInt(448f * height / width), 16) { name = "YizziFpPreviewRT" };
+                _ccPreviewRT.Create();
+
+                var camGO = new GameObject("YizziFpPreviewCam");
+                DontDestroyOnLoad(camGO);
+                _ccPreviewCam = camGO.AddComponent<Camera>();
+                if (TabletCamera != null) _ccPreviewCam.CopyFrom(TabletCamera);
+                // CopyFrom also brings the tablet camera's viewport/aspect, which crops the image.
+                _ccPreviewCam.rect             = new Rect(0f, 0f, 1f, 1f);
+                _ccPreviewCam.usePhysicalProperties = false;
+                _ccPreviewCam.targetTexture    = _ccPreviewRT;
+                _ccPreviewCam.ResetAspect();
+                _ccPreviewCam.ResetProjectionMatrix();
+                _ccPreviewCam.stereoTargetEye  = StereoTargetEyeMask.None;
+                _ccPreviewCam.depth            = (TabletCamera != null ? TabletCamera.depth : 0f) - 1f;
+                _ccPreviewCam.enabled          = false;
+
+                var sh = Shader.Find("Unlit/Texture")
+                         ?? Shader.Find("Universal Render Pipeline/Unlit")
+                         ?? Shader.Find("Sprites/Default");
+                var mat = new Material(sh) { mainTexture = _ccPreviewRT };
+                if (mat.HasProperty("_BaseMap")) mat.SetTexture("_BaseMap", _ccPreviewRT);
+
+                var quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                quad.name = "FpPreviewScreen";
+                quad.transform.SetParent(page.transform, false);
+                // Slightly in front of the tablet face (like the status texts), or most of
+                // the screen sits inside the tablet body.
+                quad.transform.localPosition = localPos + new Vector3(-0.025f, 0f, 0f);
+                quad.transform.localRotation = Quaternion.Euler(0f, 90f, 0f);
+                quad.transform.localScale    = new Vector3(width, height, 0.002f);
+                quad.GetComponent<MeshRenderer>().material = mat;
+                Destroy(quad.GetComponent<Collider>());
+                var mf = quad.GetComponent<MeshFilter>();
+                if (mf != null) mf.sharedMesh = BuildChamferBox(0.5f, 0.5f, 0.04f, 0.06f);
+            }
+            catch { }
+        }
+
+        void UpdateSettingsPreview()
+        {
+            if (_ccPreviewCam == null) return;
+            bool show = CameraClipPage != null && CameraClipPage.activeInHierarchy
+                        && meshRenderers.Count > 0 && meshRenderers[0] != null && meshRenderers[0].enabled;
+            if (_ccPreviewCam.enabled != show) _ccPreviewCam.enabled = show;
+            if (!show) return;
+            if (TabletCamera != null)
+            {
+                _ccPreviewCam.fieldOfView   = TabletCamera.fieldOfView;
+                _ccPreviewCam.nearClipPlane = TabletCamera.nearClipPlane;
+            }
+            PinSettingsPreview();
+        }
+
+        void PinSettingsPreview()
+        {
+            if (_ccPreviewCam == null || FirstPersonCameraGO == null) return;
+            var head = FirstPersonCameraGO.transform;
+            var pos = head.position + Vector3.up * fpvOffsetY + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+            _ccPreviewCam.transform.position = ClippedLensPos(pos);
+            _ccPreviewCam.transform.rotation = ApplyRollLock(StepSmoothedRot(head.rotation));
+        }
+
+        // ── Camera Settings page texts ────────────────────────────────────────────
+        static string OnOff(bool v) => v ? "ON" : "OFF";
+
+        public void SyncCameraPageTexts()
+        {
+            if (ClipLagStatusText  != null) ClipLagStatusText.text  = "RIG\nCLIP\n" + OnOff(fpvClipping);
+            if (GenRawRotText      != null) GenRawRotText.text      = "RAW\nROT\n"  + OnOff(fpvRawRotation);
+            if (GenRollLockText    != null) GenRollLockText.text    = "ROLL\nLOCK\n" + OnOff(fpvRollLock);
+            if (CamHideHeadText    != null) CamHideHeadText.text    = "HIDE\nHEAD\n" + OnOff(fpvHideHead);
+            if (CamHideFaceCosText != null) CamHideFaceCosText.text = "HIDE\nCOSM\n" + OnOff(fpvHideFaceCosmetics);
+            if (CamHideFaceOnlyText != null) CamHideFaceOnlyText.text = "HIDE\nFACE C\n" + OnOff(fpvHideFaceOnlyCosmetics);
+            if (ClipTrailValueText != null) ClipTrailValueText.text = "TRAIL\n" + clipTrailAmount.ToString("F1");
+            if (GenFpZValueText    != null) GenFpZValueText.text    = "FWD\n" + fpvOffsetZ.ToString("F2");
+            if (GenFpYValueText    != null) GenFpYValueText.text    = "UP\n"  + fpvOffsetY.ToString("F2");
+            if (_clipSpeedText     != null)
+                _clipSpeedText.text = "MIN SPD\n" + (clipMinSpeed <= 0f
+                    ? "ANY"
+                    : clipMinSpeed.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        // ── Controls button (needs 3 presses) ─────────────────────────────────────
+        const string ControlsUrl = "https://github.com/julievonix/YizziCamModReimagined#controls";
+        int    _controlsConfirmStep;
+        float  _controlsConfirmAt;
+        Action<string> _controlsLabelSet;
+        string _controlsLabelOrig;
+
+        // The prefab label is shared with THIRD PERSON ("CONTROLS\n(OPENS URL)\n\n\n\nTHIRD\nPERSON"),
+        // so only the CONTROLS part is swapped and the line count is kept.
+        const string ControlsLabelPattern = @"CONTROLS(\s*\(OPENS URL\))?";
+
+        string ControlsLabelText(string replacement) =>
+            replacement == null ? _controlsLabelOrig : ReplaceKeepingLines(_controlsLabelOrig, ControlsLabelPattern, replacement);
+
+        void ResolveControlsLabel()
+        {
+            if (_controlsLabelSet != null || MainPage == null) return;
+            const StringComparison ic = StringComparison.OrdinalIgnoreCase;
+            foreach (var t in MainPage.GetComponentsInChildren<Text>(true))
+                if (t != null && t.text != null && t.text.IndexOf("control", ic) >= 0)
+                { _controlsLabelOrig = t.text; _controlsLabelSet = s => t.text = ControlsLabelText(s); return; }
+            foreach (var t in MainPage.GetComponentsInChildren<TMP_Text>(true))
+                if (t != null && t.text != null && t.text.IndexOf("control", ic) >= 0)
+                { _controlsLabelOrig = t.text; _controlsLabelSet = s => t.text = ControlsLabelText(s); return; }
+            foreach (var t in MainPage.GetComponentsInChildren<TextMesh>(true))
+                if (t != null && t.text != null && t.text.IndexOf("control", ic) >= 0)
+                { _controlsLabelOrig = t.text; _controlsLabelSet = s => t.text = ControlsLabelText(s); return; }
+
+            var btn = MainPage.transform.Find("ControlsButton");
+            if (btn == null) return;
+            AddButtonLabel(btn.gameObject, "CONTROLS");
+            var lbl = btn.Find("LabelCanvas/Label")?.GetComponent<Text>();
+            if (lbl == null) return;
+            _controlsLabelOrig = "CONTROLS";
+            _controlsLabelSet  = s => lbl.text = ControlsLabelText(s);
+        }
+
+        void SetControlsLabel(string text)
+        {
+            ResolveControlsLabel();
+            _controlsLabelSet?.Invoke(text);
+        }
+
+        public void PressControlsButton()
+        {
+            if (_controlsConfirmStep > 0 && Time.time - _controlsConfirmAt > 2f)
+                _controlsConfirmStep = 0;
+            _controlsConfirmStep++;
+            _controlsConfirmAt = Time.time;
+            switch (_controlsConfirmStep)
+            {
+                case 1: SetControlsLabel("SURE?"); break;
+                case 2: SetControlsLabel("YES?");  break;
+                default:
+                    _controlsConfirmStep = 0;
+                    SetControlsLabel(null);
+                    Application.OpenURL(ControlsUrl);
+                    break;
+            }
+        }
+
+        void UpdateControlsConfirmTimeout()
+        {
+            if (_controlsConfirmStep > 0 && Time.time - _controlsConfirmAt > 2f)
+            {
+                _controlsConfirmStep = 0;
+                SetControlsLabel(null);
+            }
+        }
+
+        // ── Wardrobe: the game's own "hat/face cosmetics in first person" toggle ───
+        public Text WBHatViewText;
+        const string GamePrefFlagsKey = "PlayerPrefFlags0";
+
+        public static bool FirstPersonCosmeticsShown =>
+            (PlayerPrefs.GetInt(GamePrefFlagsKey, 1) & (int)PlayerPrefFlags.Flag.SHOW_1P_COSMETICS) != 0;
+
+        /// <summary>Same as the game's PlayerPrefFlags.Flip(SHOW_1P_COSMETICS) (that method is internal).</summary>
+        public void ToggleFirstPersonCosmetics()
+        {
+            bool show = !FirstPersonCosmeticsShown;
+            int flags = PlayerPrefs.GetInt(GamePrefFlagsKey, 1);
+            flags = show ? flags | (int)PlayerPrefFlags.Flag.SHOW_1P_COSMETICS
+                         : flags & ~(int)PlayerPrefFlags.Flag.SHOW_1P_COSMETICS;
+            PlayerPrefs.SetInt(GamePrefFlagsKey, flags);
+            PlayerPrefs.Save();
+            try { PlayerPrefFlags.OnFlagChange?.Invoke(PlayerPrefFlags.Flag.SHOW_1P_COSMETICS, show); }
+            catch { }
+            SyncWardrobeHatViewText();
+        }
+
+        public void SyncWardrobeHatViewText()
+        {
+            if (WBHatViewText != null)
+                WBHatViewText.text = "HAT/FACE\nVIEW\n" + OnOff(FirstPersonCosmeticsShown);
+        }
+
+        // ── Per-frame extras, called at the end of LateUpdate ─────────────────────
+        void LateUpdateExtras()
+        {
+            UpdateSettingsPreview();
+            UpdateControlsConfirmTimeout();
+            UpdateClipSpeedTracking();
+            UpdateFeedHiddenCanvases();
+            UpdateFeedHeadlessBodies();
+            UpdateLockSummonAnchor();
+        }
+
+        void LoadExtraPrefs()
+        {
+            clipMinSpeed            = Mathf.Clamp(PlayerPrefs.GetFloat("YizziClipMinSpeed", 0f), 0f, ClipMinSpeedMax);
+            hideCameraModelFromFeed = PlayerPrefs.GetInt("YizziHideCamModel", 0) == 1;
+            fpvHideFaceOnlyCosmetics = PlayerPrefs.GetInt("YizziHideFaceOnlyCosm", 0) == 1;
+        }
+
+        static Quaternion YawOnly(Quaternion rot) => Quaternion.Euler(0f, rot.eulerAngles.y, 0f);
+
+        /// <summary>Direction of the forward camera offset: the head's facing without pitch/roll,
+        /// so looking up/down rotates the view about the offset point instead of orbiting the head.</summary>
+        Vector3 FpvOffsetForward() =>
+            FirstPersonCameraGO != null ? YawOnly(FirstPersonCameraGO.transform.rotation) * Vector3.forward : Vector3.forward;
+
+        // Eye point relative to the neck pivot, in head space (metres).
+        static readonly Vector3 EyeFromNeck = new Vector3(0f, 0.11f, 0.08f);
+        const float NeckCorrectionFullAt = 0.05f;
+
+        /// <summary>Added to the eye position when an offset is set: cancels the arc the eyes make
+        /// around the neck when pitching/rolling the head, so the offset camera only turns in place
+        /// (head movement and left/right turning still move it). Fades in with the offset size so
+        /// a zero offset is plain first person.</summary>
+        Vector3 FpvPivotCorrection()
+        {
+            if (FirstPersonCameraGO == null) return Vector3.zero;
+            float w = Mathf.Clamp01(Mathf.Max(Mathf.Abs(fpvOffsetY), Mathf.Abs(fpvOffsetZ)) / NeckCorrectionFullAt);
+            if (w <= 0f) return Vector3.zero;
+            var rot = FirstPersonCameraGO.transform.rotation;
+            return w * (YawOnly(rot) * EyeFromNeck - rot * EyeFromNeck);
+        }
+
+        // ── Lock summon: turns with the head left/right; height and tilt stay fixed ─
+        // The tablet keeps the offset/rotation it had when the lock began (or when it was
+        // last let go) in the head's yaw frame, pivoting at the head horizontally and at the
+        // player's body vertically — looking up/down, tilting and ducking don't move it.
+        bool       _lsAnchored;
+        Vector3    _lsOffset;
+        Quaternion _lsRotation;
+
+        bool LockSummonFollowing =>
+            init && lockSummonActive && !_camThrowing && !_tabletExiled
+            && CameraTablet != null && CameraTablet.transform.parent == null;
+
+        Transform LockSummonHead()
+        {
+            var gt = GorillaTagger.Instance;
+            if (gt != null && gt.mainCamera != null) return gt.mainCamera.transform;
+            return Player.Instance != null ? Player.Instance.headCollider.transform : null;
+        }
+
+        void PinLockSummonToHead()
+        {
+            var head = LockSummonHead();
+            if (head == null || Player.Instance == null) return;
+            var pivot = new Vector3(head.position.x, Player.Instance.transform.position.y, head.position.z);
+            var yaw   = YawOnly(head.rotation);
+            if (!_lsAnchored)
+            {
+                var inv = Quaternion.Inverse(yaw);
+                _lsOffset   = inv * (CameraTablet.transform.position - pivot);
+                _lsRotation = inv * CameraTablet.transform.rotation;
+                _lsAnchored = true;
+            }
+            CameraTablet.transform.SetPositionAndRotation(pivot + yaw * _lsOffset, yaw * _lsRotation);
+        }
+
+        void UpdateLockSummonAnchor()
+        {
+            if (!LockSummonFollowing) _lsAnchored = false;
+        }
+
+        void LockSummonBeforeRender()
+        {
+            if (LockSummonFollowing && _lsAnchored) PinLockSummonToHead();
+        }
+
+        // ── Near clip ─────────────────────────────────────────────────────────────
+        public static string FormatNearClip(float v) =>
+            v.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+
+        public void StepNearClip(int dir)
+        {
+            // Work in whole hundredths so float drift (0.0799999) never shows up.
+            int cm = Mathf.RoundToInt(TabletCamera.nearClipPlane * 100f) + dir;
+            if (cm < 1)   cm = 100;
+            if (cm > 100) cm = 1;
+            float v = cm / 100f;
+            TabletCamera.nearClipPlane      = v;
+            ThirdPersonCamera.nearClipPlane = v;
+            if (NearClipText != null) NearClipText.text = FormatNearClip(v);
+        }
+
+        // ── Misc page: green screen removal and credit line ──────────────────────
+        /// <summary>Replaces a phrase but keeps its line breaks, so the rest of a shared
+        /// multi-line prefab label (e.g. "GREEN\nSCREEN\n\n\n\n\nBACK") stays in place.</summary>
+        static string ReplaceKeepingLines(string text, string pattern, string replacement)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            return System.Text.RegularExpressions.Regex.Replace(text, pattern, m =>
+            {
+                int lines = 0;
+                foreach (char c in m.Value) if (c == '\n') lines++;
+                string r = replacement ?? "";
+                foreach (char c in r) if (c == '\n') lines--;
+                return r + new string('\n', Mathf.Max(0, lines));
+            }, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+
+        void RemoveGreenScreenFromMiscPage()
+        {
+            if (MiscPage == null) return;
+            var greenBtn = MiscPage.transform.Find("GreenScreenButton");
+            if (greenBtn != null)
+            {
+                Buttons.Remove(greenBtn.gameObject);
+                Destroy(greenBtn.gameObject);
+            }
+            foreach (var t in MiscPage.GetComponentsInChildren<Text>(true))
+                if (t != null && t.text != null && t.text.IndexOf("GREEN", StringComparison.OrdinalIgnoreCase) >= 0)
+                    t.text = ReplaceKeepingLines(t.text, @"GREEN\s*SCREEN", "");
+            if (ColorScreenText != null) ColorScreenText.gameObject.SetActive(false);
+        }
+
+        void AddMiscPageCredit()
+        {
+            if (MiscPage == null) return;
+            Text madeBy = null;
+            foreach (var t in MiscPage.GetComponentsInChildren<Text>(true))
+                if (t != null && t.text != null && t.text.IndexOf("MADE BY", StringComparison.OrdinalIgnoreCase) >= 0)
+                { madeBy = t; break; }
+            if (madeBy == null || madeBy.transform.parent.Find("MonkCreditText") != null) return;
+
+            var credit = Instantiate(madeBy.gameObject, madeBy.transform.parent, false).GetComponent<Text>();
+            credit.name = "MonkCreditText";
+            madeBy.resizeTextForBestFit = false;
+            credit.resizeTextForBestFit = false;
+            credit.fontSize             = madeBy.fontSize;
+            credit.text                 = "CONTINUE/FIX BY MONK33";
+            credit.horizontalOverflow   = HorizontalWrapMode.Overflow;
+            credit.verticalOverflow     = VerticalWrapMode.Overflow;
+
+            // MADE BY sits in the bottom-right corner of the Misc canvas. The one-line credit
+            // (same font size) is wider than that box, so both lines are right-aligned a little
+            // in from the tablet edge and the credit grows left into the empty bottom-centre.
+            madeBy.horizontalOverflow = HorizontalWrapMode.Overflow;
+            madeBy.verticalOverflow   = VerticalWrapMode.Overflow;
+            madeBy.alignment          = TextAnchor.UpperRight;
+            credit.alignment          = TextAnchor.UpperRight;
+            // In the prefab MADE BY sits behind the canvas plane (z +0.022, other texts are at
+            // -0.037), so longer text disappears into the tablet body.
+            foreach (var t in new[] { madeBy, credit })
+            {
+                var lp = t.rectTransform.localPosition;
+                t.rectTransform.localPosition = new Vector3(lp.x, lp.y, -0.037f);
+            }
+            var edgeMargin = new Vector2(-0.04f, 0.03f);
+            credit.rectTransform.anchoredPosition += edgeMargin;
+
+            // Credit takes MADE BY's spot at the bottom; MADE BY moves up one line.
+            float lineUnits = madeBy.fontSize * 1.15f * Mathf.Max(madeBy.lineSpacing, 0.5f);
+            madeBy.rectTransform.anchoredPosition += edgeMargin + new Vector2(0f, lineUnits * madeBy.rectTransform.localScale.y);
+        }
+    }
+}

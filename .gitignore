@@ -1,2 +1,6 @@
 bin/
 obj/
+
+# LOCAL ONLY - loads hamburbur's CastingShouldBeFree model at runtime.
+# Personal use only: must never be committed or shipped in a release.
+Comps/CastingModel.cs

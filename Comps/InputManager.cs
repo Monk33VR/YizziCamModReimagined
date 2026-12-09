@@ -35,8 +35,8 @@ namespace YizziCamModV2.Comps
             "R GRIP",         // 5
             "L TRIGGER",      // 6
             "R TRIGGER",      // 7
-            "L JOYSTICK",     // 8: left stick click
-            "R JOYSTICK",     // 9: right stick click
+            "L STICK",        // 8: left stick click
+            "R STICK",        // 9: right stick click
         };
 
         static readonly List<UnityEngine.XR.InputDevice> _xrDevices = new List<UnityEngine.XR.InputDevice>();
@@ -107,6 +107,7 @@ namespace YizziCamModV2.Comps
                 ListenForCustomBind();
                 return;
             }
+            _listenPrimed = false;
 
             TeleportCamera = summonInputMode == 0
                 ? Keyboard.current != null && Keyboard.current.f6Key.isPressed
@@ -139,8 +140,60 @@ namespace YizziCamModV2.Comps
             }
         }
 
+        // On SteamVR the game reads every button through its SteamVR actions and the Unity XR
+        // devices report nothing; the game's action set already defines the stick clicks
+        // (gorillaTag_Left/RightJoystickClick). Read via reflection: SteamVR_Actions.dll isn't
+        // referenced and isn't present on every platform.
+        static bool _steamClickResolved;
+        static PropertyInfo _steamLeftClick, _steamRightClick;
+        static MethodInfo _steamGetState;
+        static object _steamSrcLeft, _steamSrcRight;
+
+        static void ResolveSteamStickClick()
+        {
+            _steamClickResolved = true;
+            try
+            {
+                System.Type actions = null, sources = null;
+                foreach (var asm in System.AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    actions ??= asm.GetType("SteamVR_Actions") ?? asm.GetType("Valve.VR.SteamVR_Actions");
+                    sources ??= asm.GetType("Valve.VR.SteamVR_Input_Sources") ?? asm.GetType("SteamVR_Input_Sources");
+                }
+                if (actions == null || sources == null) return;
+                const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
+                _steamLeftClick  = actions.GetProperty("gorillaTag_LeftJoystickClick", flags);
+                _steamRightClick = actions.GetProperty("gorillaTag_RightJoystickClick", flags);
+                if (_steamLeftClick == null || _steamRightClick == null) return;
+                _steamGetState = _steamLeftClick.PropertyType.GetMethod("GetState", new[] { sources });
+                _steamSrcLeft  = System.Enum.Parse(sources, "LeftHand");
+                _steamSrcRight = System.Enum.Parse(sources, "RightHand");
+            }
+            catch { _steamGetState = null; }
+        }
+
+        static bool TrySteamStickClick(bool leftHand)
+        {
+            if (!_steamClickResolved) ResolveSteamStickClick();
+            if (_steamGetState == null) return false;
+            try
+            {
+                var action = (leftHand ? _steamLeftClick : _steamRightClick).GetValue(null);
+                return action != null
+                    && _steamGetState.Invoke(action, new[] { leftHand ? _steamSrcLeft : _steamSrcRight }) is bool b && b;
+            }
+            catch
+            {
+                _steamGetState = null; // SteamVR not running — stop trying
+                return false;
+            }
+        }
+
         static bool ReadStickClick(bool leftHand)
         {
+            if (TrySteamStickClick(leftHand))
+                return true;
+
             // Same InputDevices GT uses — GetDevicesAtXRNode often misses stick click on PC OpenXR
             if (TryStickClickOnDevice(GetGorillaPairedDevice(leftHand)))
                 return true;
@@ -160,7 +213,8 @@ namespace YizziCamModV2.Comps
                     : UnityEngine.InputSystem.XR.XRController.rightHand;
                 if (ctrl != null)
                 {
-                    foreach (var name in new[] { "thumbstickClicked", "primary2DAxisClick", "secondary2DAxisClick" })
+                    foreach (var name in new[] { "thumbstickClicked", "joystickClicked", "trackpadClicked",
+                                                 "primary2DAxisClick", "secondary2DAxisClick" })
                     {
                         var click = ctrl.TryGetChildControl<UnityEngine.InputSystem.Controls.ButtonControl>(name);
                         if (click != null && click.isPressed) return true;
@@ -171,14 +225,35 @@ namespace YizziCamModV2.Comps
 
             return false;
         }
+        // Buttons already held when listening began (e.g. the grip holding the tablet, or the
+        // trigger of the hand that pressed the button). Ignored until released, otherwise
+        // they'd be captured on the first frame and a stick click could never be bound.
+        readonly bool[] _heldAtListenStart = new bool[10];
+        bool _listenPrimed;
+
         void ListenForCustomBind()
         {
-            // Check regular buttons first (0-7), then joystick clicks (8-9) last
-            int[] order = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+            if (!_listenPrimed)
+            {
+                for (int i = 0; i < _heldAtListenStart.Length; i++)
+                    _heldAtListenStart[i] = ReadButton(i);
+                _listenPrimed = true;
+                return;
+            }
+
+            // Stick clicks first: clicking a stick can also brush the face buttons.
+            int[] order = { 8, 9, 0, 1, 2, 3, 4, 5, 6, 7 };
             foreach (int i in order)
             {
-                if (ReadButton(i))
+                bool down = ReadButton(i);
+                if (_heldAtListenStart[i])
                 {
+                    if (!down) _heldAtListenStart[i] = false;
+                    continue;
+                }
+                if (down)
+                {
+                    _listenPrimed = false;
                     customBindIndex = i;
                     PlayerPrefs.SetInt("YizziCustomBind", i);
                     PlayerPrefs.Save();
@@ -199,7 +274,7 @@ namespace YizziCamModV2.Comps
 
         public string GetCustomBindLabel()
         {
-            if (waitingForCustomBind) return "KEY:PRESS ANY...";
+            if (waitingForCustomBind) return "KEY:PRESS...";
             if (customBindIndex >= 0 && customBindIndex < CustomBindNames.Length)
                 return "KEY:" + CustomBindNames[customBindIndex];
             return "KEY:CUSTOM";
