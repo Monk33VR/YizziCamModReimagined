@@ -50,7 +50,7 @@ namespace YizziCamModV2
             timePreset = 1;
             rain = false;
             nearClip = 0.1f;
-            summonInputMode = 0;
+            summonInputMode = 1;
             bool? legacyUseF6 = null;
             bool parsedSummonMode = false;
             fpvRawRotation = false;
@@ -109,7 +109,7 @@ namespace YizziCamModV2
             if (!parsedSummonMode && legacyUseF6.HasValue)
                 summonInputMode = legacyUseF6.Value ? 0 : 1;
             if (summonInputMode < 0 || summonInputMode > 2)
-                summonInputMode = 0;
+                summonInputMode = 1;
             return true;
         }
     }

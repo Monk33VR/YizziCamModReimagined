@@ -56,7 +56,7 @@ BepInEx\plugins\YizziCamModReimagend\
 
 
 ### *Controls:*
-* **Summon/Dismiss camera** — press **X/Y** (VR), **F6** (keyboard), or your custom summon button
+* **Summon/Dismiss camera** — press **X/Y** (VR, the default), **F6** (keyboard), or your custom summon button
 * **Set a custom summon button** — General page → summon key button until it shows `KEY:PRESS...`, then press any controller button or click a stick
 * **Toggle Lock Summon on/off** — General page → LOCK SUMMON button
 * **Summon/dismiss with Lock Summon active** — same key; camera appears locked in front of you

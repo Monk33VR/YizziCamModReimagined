@@ -3489,8 +3489,54 @@ namespace YizziCamModV2
 
         public void SendMediaKeyPublic(uint vk)
         {
-            keybd_event(vk, 0u, 0u, 0u);
-            keybd_event(vk, 0u, 2u, 0u);   // KEYEVENTF_KEYUP
+            string command = vk == MK_PLAY_PAUSE ? "play-pause"
+                           : vk == MK_NEXT       ? "next"
+                           : vk == MK_PREV       ? "prev"
+                           : null;
+            if (command == null) { SendRawMediaKey(vk); return; }
+
+            Task.Run(() =>
+            {
+                if (!RunMediaHelperCommand(command)) SendRawMediaKey(vk);
+                System.Threading.Thread.Sleep(400);
+                RefreshMediaInfo();
+            });
+        }
+
+        static void SendRawMediaKey(uint vk)
+        {
+            uint scan = vk == MK_PLAY_PAUSE ? 0x22u : vk == MK_NEXT ? 0x19u : vk == MK_PREV ? 0x10u : 0u;
+            uint ext  = scan != 0 ? 1u : 0u;   // KEYEVENTF_EXTENDEDKEY
+            keybd_event(vk, scan, ext, 0u);
+            keybd_event(vk, scan, ext | 2u, 0u);   // KEYEVENTF_KEYUP
+        }
+
+        // Play/pause, next and previous depend on the Windows media session, which some apps
+        // leave hung; the helper also knows how to reach the music app directly.
+        static bool RunMediaHelperCommand(string command)
+        {
+            try
+            {
+                string exe = YizziNowPlayingExePath;
+                if (!File.Exists(exe)) return false;
+                var psi = new System.Diagnostics.ProcessStartInfo(exe, command)
+                {
+                    UseShellExecute        = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError  = true,
+                    CreateNoWindow         = true
+                };
+                string dotnetRoot = FindDotnetRoot();
+                if (!string.IsNullOrEmpty(dotnetRoot))
+                    psi.EnvironmentVariables["DOTNET_ROOT"] = dotnetRoot;
+                using (var proc = System.Diagnostics.Process.Start(psi))
+                {
+                    if (proc == null) return false;
+                    if (!proc.WaitForExit(6000)) { try { proc.Kill(); } catch { } return true; }
+                    return proc.ExitCode == 0;
+                }
+            }
+            catch { return false; }
         }
 
         static string QuickSongExePath =>
@@ -3540,8 +3586,12 @@ namespace YizziCamModV2
                         }
                         using (var proc = System.Diagnostics.Process.Start(psi))
                         {
-                            string json = proc.StandardOutput.ReadToEnd();
-                            proc.WaitForExit(5000);
+                            // A media app that never answers Windows can hang the query tool;
+                            // without a limit the Music page would never refresh again.
+                            var read = proc.StandardOutput.ReadToEndAsync();
+                            string json = "";
+                            if (proc.WaitForExit(6000) && read.Wait(1000)) json = read.Result;
+                            else { try { proc.Kill(); } catch { } }
                             // QuickSong -all may return an array; use its first entry.
                             string title  = JsonString(json, "Title");
                             string artist = JsonString(json, "Artist");

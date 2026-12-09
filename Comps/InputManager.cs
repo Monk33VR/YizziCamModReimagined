@@ -17,7 +17,7 @@ namespace YizziCamModV2.Comps
         public bool RightPrimaryButton;
         public bool TeleportCamera;
         /// <summary>0 = F6, 1 = left X/Y, 2 = custom binding.</summary>
-        public int summonInputMode;
+        public int summonInputMode = 1;
         public Vector2 GPLeftStick;
         public Vector2 GPRightStick;
 
