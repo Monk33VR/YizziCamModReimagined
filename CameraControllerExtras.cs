@@ -337,15 +337,26 @@ namespace YizziCamModV2
             if (bodyDefault == null || bodyNoHead == null) return;
 
             bool prepared = _feedPreparedNoHead.Contains(bodyNoHead);
-            if (fpvHideHead && bodyDefault.enabled)
+            var gameBody  = rig.bodyRenderer.bodyType;
+
+            // The game itself shows the headless body (a headless outfit): it owns it.
+            if (gameBody == GorillaBodyType.NoHead)
+            {
+                if (prepared) ReleaseHeadless(bodyNoHead, disable: false);
+                return;
+            }
+            // Otherwise the game never has the headless body on, so if it is on and isn't ours
+            // it was left behind by an outfit change — both bodies would draw over each other.
+            bool stale = !prepared && bodyNoHead.enabled;
+
+            if (fpvHideHead && gameBody == GorillaBodyType.Default && bodyDefault.enabled)
             {
                 if (prepared)
                 {
                     SyncHeadlessMaterials(bodyDefault, bodyNoHead);
                     return;
                 }
-                if (bodyNoHead.enabled) return;
-                _feedPreparedNoHeadMaterials[bodyNoHead] = bodyNoHead.sharedMaterials;
+                _feedPreparedNoHeadMaterials[bodyNoHead] = stale ? null : bodyNoHead.sharedMaterials;
                 SyncHeadlessMaterials(bodyDefault, bodyNoHead);
                 _feedPreparedNoHeadOffscreen[bodyNoHead] = bodyNoHead.updateWhenOffscreen;
                 _feedPreparedNoHead.Add(bodyNoHead);
@@ -363,10 +374,11 @@ namespace YizziCamModV2
                 _feedPreparedNoHeadBones[bodyNoHead] = activated;
             }
             else if (prepared)
+                ReleaseHeadless(bodyNoHead, disable: true);
+            else if (stale)
             {
-                // Hide head turned off, or the game switched bodies itself (then the
-                // headless body is the game's again and must stay enabled).
-                ReleaseHeadless(bodyNoHead, disable: bodyDefault.enabled);
+                bodyNoHead.forceRenderingOff = false;
+                bodyNoHead.enabled = false;
             }
         }
 
@@ -401,7 +413,7 @@ namespace YizziCamModV2
             // If the game switched to the headless body itself it has already set its materials.
             if (_feedPreparedNoHeadMaterials.TryGetValue(bodyNoHead, out var mats))
             {
-                if (disable) bodyNoHead.sharedMaterials = mats;
+                if (disable && mats != null) bodyNoHead.sharedMaterials = mats;
                 _feedPreparedNoHeadMaterials.Remove(bodyNoHead);
             }
             if (disable) bodyNoHead.enabled = false;
@@ -896,6 +908,29 @@ namespace YizziCamModV2
             UpdateTaggedSkinMeshes();
             UpdateFeedHeadlessBodies();
             UpdateLockSummonAnchor();
+            ReleaseUnheldTablet();
+        }
+
+        bool TabletInHand(out bool left)
+        {
+            var parent = CameraTablet != null ? CameraTablet.transform.parent : null;
+            left = parent != null && LeftHandGO != null && parent == LeftHandGO.transform;
+            return parent != null && (left || (RightHandGO != null && parent == RightHandGO.transform));
+        }
+
+        public void ReleaseTabletFromHand()
+        {
+            if (TabletInHand(out _)) CameraTablet.transform.SetParent(null, true);
+        }
+
+        // The grab triggers only let go while the hand still touches them; once the tablet
+        // is dismissed or summoned elsewhere they never fire again, so let go on release here.
+        void ReleaseUnheldTablet()
+        {
+            var im = InputManager.instance;
+            if (im == null || !TabletInHand(out bool left)) return;
+            bool holding = left ? im.LeftGrip || im.LeftTrigger : im.RightGrip || im.RightTrigger;
+            if (!holding) CameraTablet.transform.SetParent(null, true);
         }
 
         // Costumes with their own body mesh (fur etc.) are built for their own materials; when

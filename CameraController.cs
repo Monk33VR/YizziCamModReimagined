@@ -1292,6 +1292,7 @@ namespace YizziCamModV2
                             _camThrowing = false;
                         }
                         // Dismiss
+                        ReleaseTabletFromHand();
                         lockSummonActive = false;
                         _clipInitialized = false;
                         fp      = false;
@@ -1329,6 +1330,7 @@ namespace YizziCamModV2
                         // Summon: bring the tablet back if it was exiled.
                         if (_tabletExiled)
                             _tabletExiled = false;
+                        ReleaseTabletFromHand();
                         lockSummonActive = true;
                         _lsAnchored      = false;
                         fp             = false;
@@ -1940,6 +1942,7 @@ namespace YizziCamModV2
                     FakeCameraGO.transform.localRotation = _fakeCamBaseRot;
                     FakeCameraGO.transform.localScale    = _fakeCamBaseScale;
                     _camThrowing     = false;
+                    ReleaseTabletFromHand();
                     lockSummonActive = false;
                     fp      = false;
                     flipped = false;
