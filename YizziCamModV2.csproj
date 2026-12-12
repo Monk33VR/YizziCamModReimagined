@@ -7,7 +7,23 @@
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>CS0618;CS0649</NoWarn>
+    <!-- The mod's version: shown by BepInEx ("Loading [YizziCamModReimagend x.y.z]") and in the DLL. -->
+    <Version>2.3.1</Version>
   </PropertyGroup>
+
+  <Target Name="GeneratePluginVersion" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <_PluginVersionFile>$(IntermediateOutputPath)PluginInfo.Version.g.cs</_PluginVersionFile>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_PluginVersionFile)"
+                      Lines="namespace YizziCamModV2 { public static partial class PluginInfo { public const string Version = &quot;$(Version)&quot;%3B } }"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Remove="$(_PluginVersionFile)" />
+      <Compile Include="$(_PluginVersionFile)" />
+      <FileWrites Include="$(_PluginVersionFile)" />
+    </ItemGroup>
+  </Target>
   <PropertyGroup>
     <GameDir>C:\Program Files (x86)\Steam\steamapps\common\Gorilla Tag</GameDir>
     <ManagedDir>$(GameDir)\Gorilla Tag_Data\Managed</ManagedDir>

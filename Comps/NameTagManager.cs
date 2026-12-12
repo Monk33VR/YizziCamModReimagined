@@ -33,6 +33,15 @@ namespace YizziCamModV2.Comps
         public bool ntShowJoin      = false;
         public float ntMaxDist        = 20f;
         public float ntFloatHeight    = 0.42f;
+        /// <summary>Tags stay visible in VR but are left out of the camera's view.</summary>
+        public bool ntHideFromCamera;
+
+        public void SetHideFromCamera(bool hide)
+        {
+            ntHideFromCamera = hide;
+            PlayerPrefs.SetInt("YizziNtHideFromCam", hide ? 1 : 0);
+            PlayerPrefs.Save();
+        }
 
         // ── platform sprites ─────────────────────────────────────────────────────
         public static Sprite SteamSprite    { get; private set; }
@@ -402,6 +411,8 @@ namespace YizziCamModV2.Comps
             public bool       lastVisible    = false;
             // fade-in alpha for the platform icon (0 = transparent, 1 = fully visible)
             public float      iconAlpha      = 0f;
+            // layer the tag's objects are on (-1 = not set yet)
+            public int        layer          = -1;
         }
 
         // Build queue — one new tag per frame to avoid join-spike lag
@@ -441,6 +452,7 @@ namespace YizziCamModV2.Comps
         void Awake()
         {
             Instance = this;
+            ntHideFromCamera = PlayerPrefs.GetInt("YizziNtHideFromCam", 0) == 1;
             PhotonNetwork.AddCallbackTarget(this);
             // The ping Harmony patch fires for every rig on every network packet, so
             // it is installed lazily from LateUpdate once ping is actually wanted
@@ -504,9 +516,21 @@ namespace YizziCamModV2.Comps
             Transform camTf  = Camera.main != null ? Camera.main.transform : null;
             Vector3   camPos = camTf != null ? camTf.position : Vector3.zero;
 
+            // The VR-only layer is only used when the headset still draws it.
+            var cc = CameraController.Instance;
+            int tagLayer = ntHideFromCamera && cc != null && cc.FeedHideLayerUsable
+                ? CameraController.FeedHideLayerId : 0;
+
             foreach (var tag in _tags.Values)
             {
                 if (tag.root == null) continue;
+
+                if (tag.layer != tagLayer)
+                {
+                    tag.layer = tagLayer;
+                    foreach (var t in tag.root.GetComponentsInChildren<Transform>(true))
+                        t.gameObject.layer = tagLayer;
+                }
 
                 // Use cached head transform; refresh only when null (lazy, not every frame)
                 if (tag.cachedHeadTf == null)
@@ -530,7 +554,10 @@ namespace YizziCamModV2.Comps
                 }
                 if (!inRange) continue;
 
-                tag.root.transform.position = head.position + Vector3.up * ntFloatHeight;
+                // Shrunk players get a shrunk tag, so a tag doesn't give away a tiny player.
+                float size = tag.rig != null && tag.rig.scaleFactor > 0.01f ? tag.rig.scaleFactor : 1f;
+                tag.root.transform.position   = head.position + Vector3.up * (ntFloatHeight * size);
+                tag.root.transform.localScale = Vector3.one * (TagScale * size);
 
                 if (camTf != null)
                 {
@@ -753,6 +780,8 @@ namespace YizziCamModV2.Comps
             return _bgSprite;
         }
 
+        const float TagScale = 0.002f;   // world units per canvas pixel at normal player size
+
         // Canvas dimensions — narrower so icon+name / fps+ping sit close together
         const float CanvasW    = 260f;
         const float MinCanvasH =  24f;   // everything switched off
@@ -781,7 +810,7 @@ namespace YizziCamModV2.Comps
                      ?? Resources.GetBuiltinResource<Font>("Arial.ttf");
 
             var root = new GameObject("YizziNameTag_" + actorNumber);
-            root.transform.localScale = Vector3.one * 0.002f;
+            root.transform.localScale = Vector3.one * TagScale;
 
             var canvas        = root.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.WorldSpace;
@@ -860,6 +889,8 @@ namespace YizziCamModV2.Comps
             // The cosmetics-derived platform is authoritative and is just a dictionary
             // hit, so it is checked every tick: that upgrades an earlier heuristic guess
             // for free as soon as the cosmetics callback lands, at no extra cost.
+            if (TabletReport.OwnsSteamLoginItem(tag.rig) && GetCachedPlatform(tag.rig) != "STEAM")
+                SetCachedPlatform(tag.rig, "STEAM");
             string plat = GetCachedPlatform(tag.rig);
             if (!string.IsNullOrEmpty(plat))
             {

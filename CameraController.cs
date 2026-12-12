@@ -314,6 +314,8 @@ namespace YizziCamModV2
             RefreshGenProfileLabel();
         }
 
+        public bool ProfileExists(int slot) => System.IO.File.Exists(ProfilePath(slot));
+
         public void DeleteProfile(int slot)
         {
             try { if (System.IO.File.Exists(ProfilePath(slot))) System.IO.File.Delete(ProfilePath(slot)); }
@@ -327,16 +329,24 @@ namespace YizziCamModV2
             for (int i = 0; i < ProfileSlotCount; i++)
             {
                 if (_profileSlotLabels[i] == null) continue;
-                bool exists = System.IO.File.Exists(ProfilePath(i));
-                _profileSlotLabels[i].text = exists ? $"SLOT {i + 1}: SAVED" : $"SLOT {i + 1}: EMPTY";
-                _profileSlotLabels[i].color = exists
-                    ? new Color(0.4f, 1f, 0.4f)
-                    : new Color(0.55f, 0.55f, 0.55f);
+                string path = ProfilePath(i);
+                bool exists = System.IO.File.Exists(path);
+                string title = $"SLOT {i + 1}" + (i == _activeProfileSlot && exists ? "  <color=#7FE7FF>ACTIVE</color>" : "");
+                string status;
+                if (exists)
+                {
+                    var when = System.IO.File.GetLastWriteTime(path);
+                    status = "<color=#66FF66>SAVED " + when.ToString("dd MMM HH:mm", System.Globalization.CultureInfo.InvariantCulture).ToUpperInvariant() + "</color>";
+                }
+                else status = "<color=#8C8C8C>EMPTY</color>";
+                _profileSlotLabels[i].color = TabletLabelYellow;
+                _profileSlotLabels[i].text = title + "\n" + status;
             }
         }
 
         void RefreshGenProfileLabel()
         {
+            RefreshProfileLabels();
             if (GenProfileText == null) return;
             GenProfileText.text = _activeProfileSlot >= 0
                 ? $"SLOT: {_activeProfileSlot + 1}"
@@ -465,6 +475,7 @@ namespace YizziCamModV2
         public Text NTShowFpsText;
         public Text NTShowPingText;
         public Text NTShowJoinText;
+        public Text NTInCamText;
         public Text NTDistValueText;
         public Text NTFloatValueText;
         public Text NameTagBtnLabel;
@@ -1099,6 +1110,7 @@ namespace YizziCamModV2
             SyncCameraPageTexts();
             SyncGeneralPageStatusTexts();
 
+            LinkOverlayCameras();
             init = true;
         }
 
@@ -1124,6 +1136,7 @@ namespace YizziCamModV2
         {
             if (cam != ThirdPersonCamera && cam != TabletCamera) return;
             if (!init || FirstPersonCameraGO == null) return;
+            if (ApplyBootscreenPin(cam)) return;
             // FPV, or cam-dis tracking the head (not TPV / Follow Player / camera POV).
             bool camDisHead = !fpv && CamDisHeadTracking && !lockSummonActive;
             if (!fpv && !camDisHead) return;
@@ -1134,8 +1147,7 @@ namespace YizziCamModV2
                 ? CameraFollower.transform.position
                 : FirstPersonCameraGO.transform.position;
             var pos = basePos
-                      + Vector3.up                            * fpvOffsetY
-                      + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+                      + FpvOffset();
             cam.transform.position = ClippedLensPos(pos);
 
             var headRot = camDisconnect
@@ -1239,8 +1251,7 @@ namespace YizziCamModV2
                         // This runs even when lock-summon is active so the feed never
                         // follows the floating/throwing tablet model.
                         var lensTarget = fpvHeadPos
-                            + Vector3.up                            * fpvOffsetY
-                            + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+                            + FpvOffset();
                         TabletCameraGO.transform.position      = lensTarget;
                         ThirdPersonCameraGO.transform.position = lensTarget;
                         // Compute smoothed rotation (used for both hidden and free-tablet FPV).
@@ -1282,9 +1293,8 @@ namespace YizziCamModV2
                         // Cancel any in-flight throw before dismissing
                         if (_camThrowing)
                         {
-                            CameraTablet.transform.localScale    = _camTabletBaseScale;
+                            CameraTablet.transform.localScale    = TabletScaleNow;
                             CameraTablet.transform.localRotation = Quaternion.identity;
-                            CameraTablet.transform.localScale    = _camTabletBaseScale;
                             CameraTablet.transform.localRotation = Quaternion.identity;
                             FakeCameraGO.transform.localPosition = new Vector3(0f, 0.55f, 0.1f);
                             FakeCameraGO.transform.localRotation = _fakeCamBaseRot;
@@ -1372,7 +1382,7 @@ namespace YizziCamModV2
                             TabletCameraGO.transform.SetParent(null, true);
                             _fpvLsDetached = true;
                         }
-                        CameraTablet.transform.position = head.position + flatFwd * 0.5f;
+                        CameraTablet.transform.position = head.position + flatFwd * (0.5f * PlayerScale);
                         CameraTablet.transform.rotation = Quaternion.LookRotation(flatFwd);
                         // Re-pin cameras to head after the tablet teleport (handles non-FPV
                         // and cam-dis cases; for FPV the camera is now detached so the
@@ -1380,8 +1390,7 @@ namespace YizziCamModV2
                         if (fpv && !camDisconnect)
                         {
                             var summonLens = head.position
-                                + Vector3.up                            * fpvOffsetY
-                                + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+                                + FpvOffset();
                             TabletCameraGO.transform.position      = summonLens;
                             ThirdPersonCameraGO.transform.position = summonLens;
                             TabletCameraGO.transform.rotation      = FirstPersonCameraGO.transform.rotation;
@@ -1427,8 +1436,9 @@ namespace YizziCamModV2
                     SummonToLastPage();
 
                     var head = Player.Instance.headCollider.transform;
-                    CameraTablet.transform.position = head.position + head.forward;
-                    CameraTablet.transform.LookAt(head.position);
+                    CameraTablet.transform.position = head.position + head.forward * PlayerScale;
+                    CameraTablet.transform.localScale = TabletScaleNow;
+                    CameraTablet.transform.LookAt(head.position, PlayerUp);
                     CameraTablet.transform.Rotate(0f, 180f, 0f);
 
                     ResetTabletCamera();
@@ -1453,8 +1463,7 @@ namespace YizziCamModV2
                     if (fpv && !camDisconnect && !_tabletExiled)
                     {
                         var pinPos = FirstPersonCameraGO.transform.position
-                                     + Vector3.up                            * fpvOffsetY
-                                     + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+                                     + FpvOffset();
                         TabletCameraGO.transform.position      = pinPos;
                         ThirdPersonCameraGO.transform.position = pinPos;
                     }
@@ -1531,7 +1540,8 @@ namespace YizziCamModV2
                     // is not active (lock-summon uses teleport button only to summon/dismiss).
                     if (!lockSummonActive && !camDisconnect && !lockSummon && InputManager.instance.TeleportCamera)
                     {
-                        CameraTablet.transform.position = Player.Instance.headCollider.transform.position + Player.Instance.headCollider.transform.forward;
+                        CameraTablet.transform.position = Player.Instance.headCollider.transform.position
+                                                        + Player.Instance.headCollider.transform.forward * PlayerScale;
                         foreach (MeshRenderer mr in meshRenderers) mr.enabled = true;
                         ShowButtonRenderers();
                         if (MainPage != null && !MainPage.activeSelf) MainPage.SetActive(true);
@@ -1555,8 +1565,7 @@ namespace YizziCamModV2
                         ? FirstPersonCameraGO.transform.position
                         : CameraFollower.transform.position;
                     var camTarget = camBase
-                          + Vector3.up                             * fpvOffsetY
-                          + FpvOffsetForward()  * fpvOffsetZ + FpvPivotCorrection();
+                          + FpvOffset();
                     TabletCameraGO.transform.position = camTarget;
                     ThirdPersonCameraGO.transform.position = camTarget;
                     Quaternion camDisRot = ApplyRollLock(StepSmoothedRot(CameraFollower.transform.rotation));
@@ -1576,8 +1585,7 @@ namespace YizziCamModV2
                         ? FirstPersonCameraGO.transform.position
                         : CameraFollower.transform.position;
                     var lensPos = lensBase
-                                  + Vector3.up                            * fpvOffsetY
-                                  + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+                                  + FpvOffset();
                     TabletCameraGO.transform.position     = lensPos;
                     ThirdPersonCameraGO.transform.position = lensPos;
                     // Rotation: only strip roll when roll-lock is on, applied on top of
@@ -1588,7 +1596,7 @@ namespace YizziCamModV2
                         var fwd = TabletCameraGO.transform.rotation * Vector3.forward;
                         if (fwd.sqrMagnitude > 0.001f)
                         {
-                            var levelRot = Quaternion.LookRotation(fwd, Vector3.up);
+                            var levelRot = Quaternion.LookRotation(fwd, PlayerUp);
                             TabletCameraGO.transform.rotation     = levelRot;
                             ThirdPersonCameraGO.transform.rotation = levelRot;
                         }
@@ -1602,8 +1610,7 @@ namespace YizziCamModV2
                 if (fpv && lockSummonActive && !camDisconnect && !_tabletExiled)
                 {
                     var finalLens = FirstPersonCameraGO.transform.position
-                                    + Vector3.up                            * fpvOffsetY
-                                    + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+                                    + FpvOffset();
                     TabletCameraGO.transform.position      = finalLens;
                     ThirdPersonCameraGO.transform.position = finalLens;
                 }
@@ -1917,8 +1924,7 @@ namespace YizziCamModV2
                 if (fpv && !camDisconnect)
                 {
                     var throwLensPos = FirstPersonCameraGO.transform.position
-                                       + Vector3.up                            * fpvOffsetY
-                                       + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+                                       + FpvOffset();
                     var throwLensRot = FirstPersonCameraGO.transform.rotation;
                     TabletCameraGO.transform.position      = throwLensPos;
                     ThirdPersonCameraGO.transform.position = throwLensPos;
@@ -1930,13 +1936,13 @@ namespace YizziCamModV2
                 if (_camThrowTimer >= kShrinkStart)
                 {
                     float pct = (_camThrowTimer - kShrinkStart) / (kThrowDuration - kShrinkStart);
-                    CameraTablet.transform.localScale = Vector3.Lerp(_camTabletBaseScale, Vector3.zero, pct);
+                    CameraTablet.transform.localScale = Vector3.Lerp(TabletScaleNow, Vector3.zero, pct);
                 }
 
                 if (_camThrowTimer >= kThrowDuration)
                 {
                     // Restore tablet to clean state, then dismiss
-                    CameraTablet.transform.localScale    = _camTabletBaseScale;
+                    CameraTablet.transform.localScale    = TabletScaleNow;
                     CameraTablet.transform.localRotation = Quaternion.identity;
                     FakeCameraGO.transform.localPosition = new Vector3(0f, 0.55f, 0.1f);
                     FakeCameraGO.transform.localRotation = _fakeCamBaseRot;
@@ -2350,6 +2356,7 @@ namespace YizziCamModV2
             if (NTShowFpsText  != null) NTShowFpsText.text  = $"SHOW\nFPS\n{( ntm.ntShowFps      ? "ON"  : "OFF")}";
             if (NTShowPingText != null) NTShowPingText.text = $"SHOW\nPING\n{(ntm.ntShowPing     ? "ON"  : "OFF")}";
             if (NTShowJoinText != null) NTShowJoinText.text = $"SHOW\nJOIN\n{(ntm.ntShowJoin     ? "ON"  : "OFF")}";
+            if (NTInCamText    != null) NTInCamText.text    = $"IN\nCAM\n{(!ntm.ntHideFromCamera ? "ON"  : "OFF")}";
             if (NTDistValueText  != null) NTDistValueText.text  = $"DIST: {ntm.ntMaxDist:F0}m";
             if (NTFloatValueText != null) NTFloatValueText.text = $"HEIGHT: {ntm.ntFloatHeight:F2}m";
             if (NameTagBtnLabel  != null) NameTagBtnLabel.text  = ntm.ntEnabled ? "TAGS\nON" : "NAME\nTAGS";
@@ -2388,31 +2395,7 @@ namespace YizziCamModV2
                     break;
                 case "SaveSettsBtn":
                     // Action-only — execute the save then return to MainPage
-                    {
-                        var ui = GetComponent<UI>();
-                        var ntm = Comps.NameTagManager.Instance;
-                        Settings.Save(
-                            fpv ? 0 : fp ? 1 : tpv ? 2 : 3,
-                            TabletCamera.fieldOfView,
-                            ui.showWatermark,
-                            smoothing,
-                            ui.timePreset,
-                            ui.raining,
-                            ThirdPersonCamera.nearClipPlane,
-                            InputManager.instance.summonInputMode,
-                            fpvRawRotation,
-                            fpvClipping,
-                            ntm != null && ntm.ntEnabled,
-                            ntm == null || ntm.ntShowName,
-                            ntm == null || ntm.ntShowPlatform,
-                            ntm == null || ntm.ntPlatformAsImg,
-                            ntm == null || ntm.ntShowFps,
-                            ntm == null || ntm.ntShowPing,
-                            ntm != null && ntm.ntShowJoin,
-                            ntm?.ntMaxDist ?? 20f,
-                            ntm?.ntFloatHeight ?? 0.42f
-                        );
-                    }
+                    SaveAllSettings(force: true);
                     MainPage.SetActive(true);
                     break;
                 case "LobbyHopBtn":
@@ -2897,6 +2880,8 @@ namespace YizziCamModV2
                 ntm != null && ntm.ntShowPing     ? "ON" : "OFF");
             MakeToggle("NTShowJoinBtn", "SHOW", "JOIN", 0.10f, -0.75f, ref NTShowJoinText,
                 ntm != null && ntm.ntShowJoin     ? "ON" : "OFF");
+            MakeToggle("NTInCamBtn",    "IN",   "CAM",  0.10f, -1.00f, ref NTInCamText,
+                ntm == null || !ntm.ntHideFromCamera ? "ON" : "OFF");
 
             // ── Vertical divider ──────────────────────────────────────────────────
             var vDiv = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -3309,54 +3294,78 @@ namespace YizziCamModV2
 
         void PopulateProfilePage(GameObject page, GameObject btnTemplate)
         {
-            // ── Layout ────────────────────────────────────────────────────────────
-            // 4 slots, each on its own row:
-            //   [SAVE]   SLOT N: EMPTY/SAVED   [LOAD]   [DEL]
-            // Rows from top: Y=0.58, 0.44, 0.30, 0.16
-            // Columns: SAVE Z=-0.18, label Z=-0.60, LOAD Z=-0.96, DEL Z=-1.24
+            // ── Layout: one row per slot, same 70 % buttons and 0.17 row pitch as the clip page ──
+            //   Y=0.62  SLOT 1  ACTIVE      [SAVE] [LOAD] [DEL]
+            //           SAVED 12 DEC 15:40
+            //   ...
+            //   Y=0.11  BACK  SLOT 4        [SAVE] [LOAD] [DEL]
+            // The label column starts right of BACK (Z 0); thin lines separate the rows.
             EnsureProfilesFolder();
 
-            float[] rowY = { 0.64f, 0.44f, 0.24f, 0.04f };
+            float[] rowY = { 0.62f, 0.45f, 0.28f, 0.11f };
+            const float labelZ = -0.40f, saveZ = -0.74f, loadZ = -0.97f, delZ = -1.20f;
+            const float btnScale = 0.7f;
             var bp = btnTemplate.transform.localPosition;
+
+            GameObject MakeBtn(string name, string label, float y, float z)
+            {
+                var btn = Instantiate(btnTemplate, page.transform);
+                btn.name = name;
+                btn.transform.localPosition = bp + new Vector3(0f, y, z);
+                btn.transform.localScale    = btnTemplate.transform.localScale * btnScale;
+                AddButtonLabel(btn, label);
+                var l = btn.GetComponentInChildren<Text>(true);
+                if (l != null)
+                {
+                    l.resizeTextForBestFit = true;
+                    l.resizeTextMinSize    = 8;
+                    l.resizeTextMaxSize    = TabletWorldButtonFontSize;
+                }
+                Buttons.Add(btn);
+                btn.AddComponent<YzGButton>();
+                return btn;
+            }
+
+            void MakeDivider(float y)
+            {
+                var go = new GameObject("ProfDivider");
+                go.transform.SetParent(page.transform, false);
+                go.transform.localPosition = bp + new Vector3(-0.02f, y, (labelZ - 0.18f + delZ - 0.09f) * 0.5f);
+                go.transform.localRotation = Quaternion.Euler(0f, 90f, 0f);
+                go.transform.localScale    = Vector3.one * 0.003f;
+                go.AddComponent<Canvas>().renderMode = RenderMode.WorldSpace;
+                go.GetComponent<RectTransform>().sizeDelta = new Vector2(Mathf.Abs(delZ - 0.09f - (labelZ - 0.18f)) / 0.003f, 2f);
+                var img = new GameObject("Line").AddComponent<Image>();
+                img.transform.SetParent(go.transform, false);
+                var rt = img.rectTransform;
+                rt.anchorMin = Vector2.zero; rt.anchorMax = Vector2.one;
+                rt.offsetMin = Vector2.zero; rt.offsetMax = Vector2.zero;
+                img.color = new Color(0f, 0f, 0f, 0.35f);
+                img.raycastTarget = false;
+            }
 
             for (int i = 0; i < ProfileSlotCount; i++)
             {
-                int slot = i; // capture for lambda
+                var lbl = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, rowY[i], labelZ));
+                lbl.transform.parent.GetComponent<RectTransform>().sizeDelta = new Vector2(140f, 50f);
+                lbl.fontSize    = 17;
+                lbl.lineSpacing = 1.1f;
+                lbl.horizontalOverflow   = HorizontalWrapMode.Wrap;
+                lbl.verticalOverflow     = VerticalWrapMode.Truncate;
+                lbl.resizeTextForBestFit = true;
+                lbl.resizeTextMinSize    = 8;
+                lbl.resizeTextMaxSize    = 17;
+                lbl.alignment   = TextAnchor.MiddleLeft;
+                lbl.supportRichText = true;
+                _profileSlotLabels[i] = lbl;
 
-                // SAVE button
-                var saveBtn = Instantiate(btnTemplate, page.transform);
-                saveBtn.name = $"ProfSaveBtn{slot}";
-                saveBtn.transform.localPosition = bp + new Vector3(0f, rowY[i], -0.18f);
-                AddButtonLabel(saveBtn, "SAVE");
-                Buttons.Add(saveBtn);
-                saveBtn.AddComponent<YzGButton>();
+                MakeBtn($"ProfSaveBtn{i}", "SAVE", rowY[i], saveZ);
+                MakeBtn($"ProfLoadBtn{i}", "LOAD", rowY[i], loadZ);
+                MakeBtn($"ProfDelBtn{i}",  "DEL",  rowY[i], delZ);
 
-                // Slot status label
-                bool exists = System.IO.File.Exists(ProfilePath(slot));
-                var lbl = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, rowY[i], -0.60f));
-                lbl.text  = exists ? $"SLOT {slot + 1}: SAVED" : $"SLOT {slot + 1}: EMPTY";
-                lbl.color = exists ? new Color(0.4f, 1f, 0.4f) : new Color(0.55f, 0.55f, 0.55f);
-                var lblRT = lbl.GetComponent<RectTransform>();
-                if (lblRT != null) lblRT.sizeDelta = new Vector2(220f, 40f);
-                _profileSlotLabels[slot] = lbl;
-
-                // LOAD button
-                var loadBtn = Instantiate(btnTemplate, page.transform);
-                loadBtn.name = $"ProfLoadBtn{slot}";
-                loadBtn.transform.localPosition = bp + new Vector3(0f, rowY[i], -0.96f);
-                AddButtonLabel(loadBtn, "LOAD");
-                Buttons.Add(loadBtn);
-                loadBtn.AddComponent<YzGButton>();
-
-                // DEL button
-                var delBtn = Instantiate(btnTemplate, page.transform);
-                delBtn.name = $"ProfDelBtn{slot}";
-                delBtn.transform.localPosition = bp + new Vector3(0f, rowY[i], -1.24f);
-                AddButtonLabel(delBtn, "DEL");
-                Buttons.Add(delBtn);
-                delBtn.AddComponent<YzGButton>();
+                if (i > 0) MakeDivider((rowY[i - 1] + rowY[i]) * 0.5f);
             }
-
+            RefreshProfileLabels();
         }
 
         void PopulateCameraClipPage(GameObject page, GameObject btnTemplate)

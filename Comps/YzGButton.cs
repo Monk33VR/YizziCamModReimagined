@@ -53,7 +53,54 @@ namespace YizziCamModV2.Comps
             }
             Invoke("ButtonTimer", 0.3f);
         }
-        void OnDisable() { CameraController.Instance.canbeused = false; }
+        void OnDisable()
+        {
+            CameraController.Instance.canbeused = false;
+            if (_deletePresses > 0) ResetDelete(GetComponentInChildren<Text>(true));
+        }
+
+        // A profile is deleted only on the third press within a few seconds.
+        const int   DeletePressesNeeded = 3;
+        const float DeletePressWindow   = 3f;
+        const string DeleteLabel        = "DEL";
+        int       _deletePresses;
+        Coroutine _deleteReset;
+
+        void PressDelete(int slot)
+        {
+            var cc  = CameraController.Instance;
+            var lbl = GetComponentInChildren<Text>(true);
+            if (_deleteReset != null) { StopCoroutine(_deleteReset); _deleteReset = null; }
+            if (!cc.ProfileExists(slot))
+            {
+                ResetDelete(lbl);
+                FlashLabel("EMPTY");
+                return;
+            }
+            _deletePresses++;
+            if (_deletePresses >= DeletePressesNeeded)
+            {
+                ResetDelete(lbl);
+                cc.DeleteProfile(slot);
+                FlashLabel("DELETED");
+                return;
+            }
+            if (lbl != null) lbl.text = "SURE?\n" + (DeletePressesNeeded - _deletePresses) + " MORE";
+            _deleteReset = StartCoroutine(ResetDeleteLater(lbl));
+        }
+
+        IEnumerator ResetDeleteLater(Text lbl)
+        {
+            yield return new WaitForSeconds(DeletePressWindow);
+            _deleteReset = null;
+            ResetDelete(lbl);
+        }
+
+        void ResetDelete(Text lbl)
+        {
+            _deletePresses = 0;
+            if (lbl != null && !_isFlashing) lbl.text = DeleteLabel;
+        }
         void ButtonTimer()
         {
             ResolveHands();
@@ -331,29 +378,7 @@ namespace YizziCamModV2.Comps
                     case "SaveSettsBtn":
                         {
                             FlashDone();
-                            var ui = CameraController.Instance.GetComponent<UI>();
-                            var ntm = NameTagManager.Instance;
-                            Settings.Save(
-                                CameraController.Instance.fpv ? 0 : CameraController.Instance.fp ? 1 : CameraController.Instance.tpv ? 2 : 3,
-                                CameraController.Instance.TabletCamera.fieldOfView,
-                                ui.showWatermark,
-                                CameraController.Instance.smoothing,
-                                ui.timePreset,
-                                ui.raining,
-                                CameraController.Instance.ThirdPersonCamera.nearClipPlane,
-                                InputManager.instance.summonInputMode,
-                                CameraController.Instance.fpvRawRotation,
-                                CameraController.Instance.fpvClipping,
-                                ntm != null && ntm.ntEnabled,
-                                ntm == null || ntm.ntShowName,
-                                ntm == null || ntm.ntShowPlatform,
-                                ntm == null || ntm.ntPlatformAsImg,
-                                ntm == null || ntm.ntShowFps,
-                                ntm == null || ntm.ntShowPing,
-                                ntm != null && ntm.ntShowJoin,
-                                ntm?.ntMaxDist ?? 20f,
-                                ntm?.ntFloatHeight ?? 0.42f
-                            );
+                            CameraController.Instance.SaveAllSettings(force: true);
                         }
                         break;
                     case "LobbyHopBtn":
@@ -544,18 +569,28 @@ namespace YizziCamModV2.Comps
                         CameraController.Instance.SyncCameraPageTexts();
                         break;
                     // ── Profile slots (0-3) ───────────────────────────────────────
-                    case "ProfSaveBtn0": CameraController.Instance.SaveProfile(0); FlashDone(); break;
-                    case "ProfSaveBtn1": CameraController.Instance.SaveProfile(1); FlashDone(); break;
-                    case "ProfSaveBtn2": CameraController.Instance.SaveProfile(2); FlashDone(); break;
-                    case "ProfSaveBtn3": CameraController.Instance.SaveProfile(3); FlashDone(); break;
+                    case "ProfSaveBtn0":
+                    case "ProfSaveBtn1":
+                    case "ProfSaveBtn2":
+                    case "ProfSaveBtn3":
+                    {
+                        // A saved slot is never overwritten; it has to be deleted first.
+                        int slot = this.name[this.name.Length - 1] - '0';
+                        if (CameraController.Instance.ProfileExists(slot)) { FlashLabel("DEL\nFIRST"); break; }
+                        CameraController.Instance.SaveProfile(slot);
+                        FlashDone();
+                        break;
+                    }
                     case "ProfLoadBtn0": CameraController.Instance.LoadProfile(0); FlashDone(); break;
                     case "ProfLoadBtn1": CameraController.Instance.LoadProfile(1); FlashDone(); break;
                     case "ProfLoadBtn2": CameraController.Instance.LoadProfile(2); FlashDone(); break;
                     case "ProfLoadBtn3": CameraController.Instance.LoadProfile(3); FlashDone(); break;
-                    case "ProfDelBtn0":  CameraController.Instance.DeleteProfile(0); FlashLabel("DELETED"); break;
-                    case "ProfDelBtn1":  CameraController.Instance.DeleteProfile(1); FlashLabel("DELETED"); break;
-                    case "ProfDelBtn2":  CameraController.Instance.DeleteProfile(2); FlashLabel("DELETED"); break;
-                    case "ProfDelBtn3":  CameraController.Instance.DeleteProfile(3); FlashLabel("DELETED"); break;
+                    case "ProfDelBtn0":
+                    case "ProfDelBtn1":
+                    case "ProfDelBtn2":
+                    case "ProfDelBtn3":
+                        PressDelete(this.name[this.name.Length - 1] - '0');
+                        break;
 
                     // Hide head / cosmetics apply only to the camera feed (see CameraController.BeginFeedHide).
                     case "CamHideHeadBtn":
@@ -580,7 +615,6 @@ namespace YizziCamModV2.Comps
                         var cc = CameraController.Instance;
                         float step = this.name == "CSPlusBtn" ? CameraController.ClipMinSpeedStep : -CameraController.ClipMinSpeedStep;
                         cc.SetClipMinSpeed(cc.clipMinSpeed + step);
-                        cc.canbeused = true;
                         break;
                     }
                     case "CTMinusBtn":
@@ -682,6 +716,14 @@ namespace YizziCamModV2.Comps
                             if (ntm == null) break;
                             ntm.ntShowJoin = !ntm.ntShowJoin;
                             ntm.RefreshAllTags();
+                            CameraController.Instance.SyncNameTagsPageTexts();
+                        }
+                        break;
+                    case "NTInCamBtn":
+                        {
+                            var ntm = NameTagManager.Instance;
+                            if (ntm == null) break;
+                            ntm.SetHideFromCamera(!ntm.ntHideFromCamera);
                             CameraController.Instance.SyncNameTagsPageTexts();
                         }
                         break;

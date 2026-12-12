@@ -138,10 +138,19 @@ namespace YizziCamModV2.Comps
                 }
             }
 
-            // Auto-load last used profile (saved via PlayerPrefs by LoadProfile)
+            var saved = Settings.ReadAll();
+            var camCtl = CameraController.Instance;
+            camCtl?.ApplySavedSettings(saved);
+
+            // The auto-saved file already holds any changes made after the last profile was
+            // loaded, so only older files fall back to re-applying that profile.
             int lastSlot = PlayerPrefs.GetInt("YizziLastProfileSlot", -1);
             if (lastSlot >= 0 && lastSlot < CameraController.ProfileSlotCount)
-                CameraController.Instance?.LoadProfile(lastSlot);
+            {
+                if (saved.ContainsKey(Settings.FormatKey)) camCtl?.MarkActiveProfileSlot(lastSlot);
+                else camCtl?.LoadProfile(lastSlot);
+            }
+            camCtl?.BeginSettingsAutoSave();
         }
 
         // Pending name tag settings if NameTagManager wasn't ready when settings loaded
@@ -430,28 +439,7 @@ namespace YizziCamModV2.Comps
 
                 if (GUI.Button(new Rect(35f, y, 165f, 22f), "Save Settings"))
                 {
-                    var ntm2 = NameTagManager.Instance;
-                    Settings.Save(
-                        GetCurrentViewMode(),
-                        CameraController.Instance.TabletCamera.fieldOfView,
-                        showWatermark,
-                        CameraController.Instance.smoothing,
-                        timePreset,
-                        raining,
-                        CameraController.Instance.ThirdPersonCamera.nearClipPlane,
-                        InputManager.instance.summonInputMode,
-                        CameraController.Instance.fpvRawRotation,
-                        CameraController.Instance.fpvClipping,
-                        ntm2 != null && ntm2.ntEnabled,
-                        ntm2 == null || ntm2.ntShowName,
-                        ntm2 == null || ntm2.ntShowPlatform,
-                        ntm2 == null || ntm2.ntPlatformAsImg,
-                        ntm2 == null || ntm2.ntShowFps,
-                        ntm2 == null || ntm2.ntShowPing,
-                        ntm2 != null && ntm2.ntShowJoin,
-                        ntm2?.ntMaxDist ?? 20f,
-                        ntm2?.ntFloatHeight ?? 0.42f
-                    );
+                    CameraController.Instance.SaveAllSettings(force: true);
                 }
 
                 if (!PhotonNetwork.InRoom) { specui = false; followobject = null; }

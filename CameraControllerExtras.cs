@@ -84,7 +84,7 @@ namespace YizziCamModV2
         {
             if (!fpvRollLock) return rot;
             var fwd = rot * Vector3.forward;
-            return fwd.sqrMagnitude > 0.001f ? Quaternion.LookRotation(fwd, Vector3.up) : rot;
+            return fwd.sqrMagnitude > 0.001f ? Quaternion.LookRotation(fwd, PlayerUp) : rot;
         }
 
         // ── Rig clipping ──────────────────────────────────────────────────────────
@@ -126,7 +126,8 @@ namespace YizziCamModV2
         {
             var p = Player.Instance;
             if (p == null) return;
-            float speed = p.AveragedVelocity.magnitude;
+            // In body sizes per second, so shrunk players reach the same threshold.
+            float speed = p.AveragedVelocity.magnitude / PlayerScale;
             float now   = Time.time;
             if (speed >= _clipPeakSpeed || now - _clipPeakTime > ClipPeakHoldSeconds)
             {
@@ -442,11 +443,15 @@ namespace YizziCamModV2
         {
             if (!init || !IsFeedCamera(cam)) return;
             if (cam == _ccPreviewCam) PinSettingsPreview();
+            BeginScaledNearClip(cam);
+            BeginOverlayMask(cam);
             BeginFeedHide(cam);
         }
 
         void FeedEndCameraRendering(ScriptableRenderContext ctx, Camera cam)
         {
+            EndOverlayMask(cam);
+            EndScaledNearClip(cam);
             if (IsFeedCamera(cam)) EndFeedHide();
         }
 
@@ -454,11 +459,15 @@ namespace YizziCamModV2
         {
             if (!init || !IsFeedCamera(cam)) return;
             if (cam == _ccPreviewCam) PinSettingsPreview();
+            BeginScaledNearClip(cam);
+            BeginOverlayMask(cam);
             BeginFeedHide(cam);
         }
 
         void FeedPostRender(Camera cam)
         {
+            EndOverlayMask(cam);
+            EndScaledNearClip(cam);
             if (IsFeedCamera(cam)) EndFeedHide();
         }
 
@@ -652,12 +661,39 @@ namespace YizziCamModV2
             return main != null && (main.cullingMask & (1 << FeedHideLayer)) != 0;
         }
 
+        public const int FeedHideLayerId = FeedHideLayer;
+
+        /// <summary>Whether objects on the VR-only layer are still drawn in the headset.</summary>
+        public bool FeedHideLayerUsable
+        {
+            get
+            {
+                if (_feedLayerUsableFrame != Time.frameCount)
+                {
+                    _feedLayerUsableFrame = Time.frameCount;
+                    _feedLayerUsable = MainCameraRendersFeedHideLayer();
+                }
+                return _feedLayerUsable;
+            }
+        }
+        int  _feedLayerUsableFrame = -1;
+        bool _feedLayerUsable;
+
         void UpdateFeedHiddenCanvases()
         {
-            bool want = hideCameraModelFromFeed && CameraTablet != null && MainCameraRendersFeedHideLayer();
+            var ntm = Comps.NameTagManager.Instance;
+            bool tags = ntm != null && ntm.ntEnabled && ntm.ntHideFromCamera && FeedHideLayerUsable;
+            bool want = hideCameraModelFromFeed && CameraTablet != null && FeedHideLayerUsable;
             if (!want)
             {
                 if (_feedCanvasLayerActive) RestoreFeedCanvasLayers();
+                if (tags)
+                {
+                    ExcludeFeedHideLayer(ThirdPersonCamera);
+                    ExcludeFeedHideLayer(TabletCamera);
+                    ExcludeFeedHideLayer(_ccPreviewCam);
+                }
+                else if (_feedMaskRemoved.Count > 0) RestoreFeedMasks();
                 return;
             }
             _feedCanvasLayerActive = true;
@@ -696,6 +732,11 @@ namespace YizziCamModV2
             foreach (var kv in _feedLayerMoved)
                 if (kv.Key != null) kv.Key.layer = kv.Value;
             _feedLayerMoved.Clear();
+            RestoreFeedMasks();
+        }
+
+        void RestoreFeedMasks()
+        {
             foreach (var cam in _feedMaskRemoved)
                 if (cam != null) cam.cullingMask |= 1 << FeedHideLayer;
             _feedMaskRemoved.Clear();
@@ -776,7 +817,7 @@ namespace YizziCamModV2
         {
             if (_ccPreviewCam == null || FirstPersonCameraGO == null) return;
             var head = FirstPersonCameraGO.transform;
-            var pos = head.position + Vector3.up * fpvOffsetY + FpvOffsetForward() * fpvOffsetZ + FpvPivotCorrection();
+            var pos = head.position + FpvOffset();
             _ccPreviewCam.transform.position = ClippedLensPos(pos);
             _ccPreviewCam.transform.rotation = ApplyRollLock(StepSmoothedRot(head.rotation));
         }
@@ -901,6 +942,7 @@ namespace YizziCamModV2
         // ── Per-frame extras, called at the end of LateUpdate ─────────────────────
         void LateUpdateExtras()
         {
+            UpdateBootscreenView();
             UpdateSettingsPreview();
             UpdateControlsConfirmTimeout();
             UpdateClipSpeedTracking();
@@ -909,6 +951,148 @@ namespace YizziCamModV2
             UpdateFeedHeadlessBodies();
             UpdateLockSummonAnchor();
             ReleaseUnheldTablet();
+            KeepTabletPlayerSized();
+            UpdateSettingsAutoSave();
+        }
+
+        // The game's overlay room (the "Waking up..." startup screen, report/age screens): a
+        // dome around the head with the level hidden. The game frames it from the head with
+        // its own cameras, so while it is up the mod's cameras do the same.
+        public bool BootscreenShowing { get; private set; }
+        const float BootscreenNearClip = 0.01f;
+
+        void UpdateBootscreenView()
+        {
+            LinkOverlayCameras();
+            bool showing;
+            try { showing = PrivateUIRoom.GetInOverlay(); }
+            catch { showing = false; }
+            if (showing != BootscreenShowing)
+            {
+                if (showing) _vcamEnabledBeforeOverlay = CMVirtualCamera != null && CMVirtualCamera.enabled;
+                else if (CMVirtualCamera != null) CMVirtualCamera.enabled = _vcamEnabledBeforeOverlay;
+            }
+            BootscreenShowing = showing;
+            if (!showing) return;
+            ApplyBootscreenPin(ThirdPersonCamera);
+            ApplyBootscreenPin(TabletCamera);
+        }
+
+        // The overlay finds the shoulder camera under the game's own camera rig, which the mod
+        // has moved onto the tablet. Without it the overlay throws every frame (text never turns
+        // to face the player, audio never comes back), so it is handed the camera directly.
+        static readonly System.Reflection.FieldInfo _uiRoomShoulderCamField =
+            typeof(PrivateUIRoom).GetField("_shoulderCameraReference", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        static readonly System.Reflection.FieldInfo _uiRoomVcamField =
+            typeof(PrivateUIRoom).GetField("_virtualCameraReference", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        bool _vcamEnabledBeforeOverlay;
+
+        void LinkOverlayCameras()
+        {
+            if (ThirdPersonCamera == null || CMVirtualCamera == null) return;
+            try
+            {
+                if (_uiRoomShoulderCamField != null && !(_uiRoomShoulderCamField.GetValue(null) is Camera c && c != null))
+                    _uiRoomShoulderCamField.SetValue(null, ThirdPersonCamera);
+                if (_uiRoomVcamField != null && !(_uiRoomVcamField.GetValue(null) is Component v && v != null))
+                    _uiRoomVcamField.SetValue(null, CMVirtualCamera);
+            }
+            catch { }
+        }
+
+        static readonly System.Reflection.FieldInfo _uiRoomInstanceField =
+            typeof(PrivateUIRoom).GetField("instance", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        static readonly System.Reflection.FieldInfo _uiRoomRootField =
+            typeof(PrivateUIRoom).GetField("_uiRoot", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        /// <summary>The level, steady pose the game frames its overlay from (it only moves after
+        /// a big turn or step), so the text stays centred instead of following every head motion.</summary>
+        Transform OverlayViewRoot()
+        {
+            try
+            {
+                var room = _uiRoomInstanceField?.GetValue(null);
+                return room != null ? _uiRoomRootField?.GetValue(room) as Transform : null;
+            }
+            catch { return null; }
+        }
+
+        /// <returns>True when the camera was pinned to the game's overlay viewpoint.</returns>
+        bool ApplyBootscreenPin(Camera cam)
+        {
+            if (!BootscreenShowing || cam == null) return false;
+            if (cam != ThirdPersonCamera && cam != TabletCamera) return false;
+            var root = OverlayViewRoot();
+            if (root != null)
+            {
+                cam.transform.SetPositionAndRotation(root.position, root.rotation);
+                return true;
+            }
+            if (FirstPersonCameraGO == null) return false;
+            var eye = FirstPersonCameraGO.transform;
+            cam.transform.SetPositionAndRotation(eye.position, YawOnly(eye.rotation));
+            return true;
+        }
+
+        // Near clip for the player's size; the camera's own value stays the saved setting
+        // outside of rendering.
+        Camera _nearClipCam;
+        float  _nearClipSaved;
+
+        // The game hides the level while its overlay room is up by masking the main camera and
+        // the shoulder camera it finds under its own rig; the mod's cameras live on the tablet,
+        // so they copy the main camera's mask while drawing.
+        Camera _overlayMaskCam;
+        int    _overlayMaskSaved;
+
+        void BeginOverlayMask(Camera cam)
+        {
+            if (_overlayMaskCam != null) EndOverlayMask(_overlayMaskCam);
+            if (!BootscreenShowing || (cam != ThirdPersonCamera && cam != TabletCamera)) return;
+            if (FirstPersonCamera == null) return;
+            _overlayMaskCam = cam;
+            _overlayMaskSaved = cam.cullingMask;
+            cam.cullingMask = FirstPersonCamera.cullingMask;
+        }
+
+        void EndOverlayMask(Camera cam)
+        {
+            if (_overlayMaskCam == null || cam != _overlayMaskCam) return;
+            _overlayMaskCam.cullingMask = _overlayMaskSaved;
+            _overlayMaskCam = null;
+        }
+
+        void BeginScaledNearClip(Camera cam)
+        {
+            if (_nearClipCam != null) EndScaledNearClip(_nearClipCam);
+            if (cam != ThirdPersonCamera && cam != TabletCamera && cam != _ccPreviewCam) return;
+            float want = BootscreenShowing ? Mathf.Min(cam.nearClipPlane, BootscreenNearClip)
+                                           : cam.nearClipPlane * PlayerScale;
+            want = Mathf.Max(want, 0.001f);
+            if (Mathf.Abs(want - cam.nearClipPlane) < 1e-5f) return;
+            _nearClipCam = cam;
+            _nearClipSaved = cam.nearClipPlane;
+            cam.nearClipPlane = want;
+        }
+
+        void EndScaledNearClip(Camera cam)
+        {
+            if (_nearClipCam == null || cam != _nearClipCam) return;
+            _nearClipCam.nearClipPlane = _nearClipSaved;
+            _nearClipCam = null;
+        }
+
+        /// <summary>The tablet's scale for the player's current size.</summary>
+        Vector3 TabletScaleNow => _camTabletBaseScale * PlayerScale;
+
+        // A held tablet already scales with the hand it is parented to.
+        void KeepTabletPlayerSized()
+        {
+            if (CameraTablet == null || _camThrowing || CameraTablet.transform.parent != null) return;
+            if (_camTabletBaseScale == Vector3.zero) return;
+            Vector3 want = TabletScaleNow;
+            if ((CameraTablet.transform.localScale - want).sqrMagnitude > 1e-8f)
+                CameraTablet.transform.localScale = want;
         }
 
         bool TabletInHand(out bool left)
@@ -1073,20 +1257,214 @@ namespace YizziCamModV2
             fpvHideFaceOnlyCosmetics = PlayerPrefs.GetInt("YizziHideFaceOnlyCosm", 0) == 1;
         }
 
-        static Quaternion YawOnly(Quaternion rot) => Quaternion.Euler(0f, rot.eulerAngles.y, 0f);
+        // ── Settings file: every setting is written to YizziCamMod.cfg as soon as it changes ─
+        bool   _settingsAutoSave;
+        string _lastSavedSettings;
+        float  _nextSettingsCheck;
+        int    _savedViewMode;
 
-        /// <summary>Direction of the forward camera offset: the head's facing without pitch/roll,
-        /// so looking up/down rotates the view about the offset point instead of orbiting the head.</summary>
+        public void BeginSettingsAutoSave()
+        {
+            _savedViewMode = CurrentViewMode();
+            _settingsAutoSave = true;
+            _nextSettingsCheck = 0f;
+        }
+
+        public void MarkActiveProfileSlot(int slot)
+        {
+            _activeProfileSlot = slot;
+            RefreshGenProfileLabel();
+        }
+
+        int CurrentViewMode() => fpv ? 0 : fp ? 1 : tpv ? 2 : 3;
+
+        void UpdateSettingsAutoSave()
+        {
+            if (!_settingsAutoSave || Time.unscaledTime < _nextSettingsCheck) return;
+            _nextSettingsCheck = Time.unscaledTime + 1f;
+            SaveAllSettings(force: false);
+        }
+
+        void OnApplicationQuit()
+        {
+            if (_settingsAutoSave) SaveAllSettings(force: false);
+        }
+
+        /// <summary>Writes every setting; skipped while nothing changed unless forced.</summary>
+        public void SaveAllSettings(bool force)
+        {
+            string text = BuildSettingsText();
+            if (text == null) return;
+            if (!force && text == _lastSavedSettings) return;
+            if (Settings.WriteAllText(text)) _lastSavedSettings = text;
+        }
+
+        string BuildSettingsText()
+        {
+            var ui  = GetComponent<Comps.UI>();
+            var ntm = Comps.NameTagManager.Instance;
+            var im  = InputManager.instance;
+            // Until these exist their settings are only defaults; saving now would overwrite the file.
+            if (!init || ui == null || ntm == null || im == null || TabletCamera == null || ThirdPersonCamera == null)
+                return null;
+
+            // Lock summon temporarily leaves every view mode off; keep the mode it came from.
+            if (!lockSummonActive) _savedViewMode = CurrentViewMode();
+
+            var sb = new System.Text.StringBuilder(1024);
+            void W(string key, string value) => sb.Append(key).Append('=').Append(value).Append('\n');
+            void B(string key, bool value) => W(key, value ? "1" : "0");
+            void F(string key, float value, string format) => W(key, Settings.Num(value, format));
+
+            W(Settings.FormatKey, "2");
+            // Camera
+            W("viewMode", _savedViewMode.ToString());
+            F("fov", TabletCamera.fieldOfView, "F2");
+            F("nearClip", ThirdPersonCamera.nearClipPlane, "F4");
+            F("smoothing", smoothing, "F4");
+            B("fpvRawRotation", fpvRawRotation);
+            B("fpvRollLock", fpvRollLock);
+            F("fpvOffsetY", fpvOffsetY, "F4");
+            F("fpvOffsetZ", fpvOffsetZ, "F4");
+            B("fpvClipping", fpvClipping);
+            F("clipTrailAmount", clipTrailAmount, "F2");
+            F("clipMinSpeed", clipMinSpeed, "F1");
+            B("fpvHideHead", fpvHideHead);
+            B("fpvHideCosmetics", fpvHideFaceCosmetics);
+            B("fpvHideFaceOnly", fpvHideFaceOnlyCosmetics);
+            B("hideCamModel", hideCameraModelFromFeed);
+            B("camDisconnect", camDisconnect);
+            B("lockSummon", lockSummon);
+            F("minDist", minDist, "F1");
+            W("fpSpeedLevel", FpSpeedLevel.ToString());
+            W("tpvMode", TPVMode.ToString());
+            B("followHeadRot", followheadrot);
+            W("summonMode", im.summonInputMode.ToString());
+            // World / UI
+            B("watermark", ui.showWatermark);
+            W("timePreset", ui.timePreset.ToString());
+            B("rain", ui.raining);
+            // Name tags
+            B("ntEnabled", ntm.ntEnabled);
+            B("ntShowName", ntm.ntShowName);
+            B("ntShowPlatform", ntm.ntShowPlatform);
+            B("ntPlatformAsImg", ntm.ntPlatformAsImg);
+            B("ntShowFps", ntm.ntShowFps);
+            B("ntShowPing", ntm.ntShowPing);
+            B("ntShowJoin", ntm.ntShowJoin);
+            B("ntHideFromCam", ntm.ntHideFromCamera);
+            F("ntMaxDist", ntm.ntMaxDist, "F1");
+            F("ntFloatHeight", ntm.ntFloatHeight, "F3");
+            return sb.ToString();
+        }
+
+        /// <summary>Applies the settings the older loader doesn't know about.</summary>
+        public void ApplySavedSettings(Dictionary<string, string> s)
+        {
+            if (s == null || s.Count == 0) return;
+            bool Has(string key, out string v) => s.TryGetValue(key, out v);
+            string val;
+
+            if (Has("fpvRollLock", out val))      fpvRollLock = val == "1";
+            if (Has("fpvOffsetY", out val))       fpvOffsetY = Settings.ParseFloat(val, fpvOffsetY);
+            if (Has("fpvOffsetZ", out val))       fpvOffsetZ = Settings.ParseFloat(val, fpvOffsetZ);
+            if (Has("clipTrailAmount", out val))  clipTrailAmount = Mathf.Clamp(Settings.ParseFloat(val, clipTrailAmount), ClipTrailMin, ClipTrailMax);
+            if (Has("clipMinSpeed", out val))     SetClipMinSpeed(Settings.ParseFloat(val, clipMinSpeed));
+            if (Has("fpvHideHead", out val))      fpvHideHead = val == "1";
+            if (Has("fpvHideCosmetics", out val)) fpvHideFaceCosmetics = val == "1";
+            if (Has("fpvHideFaceOnly", out val))
+            {
+                fpvHideFaceOnlyCosmetics = val == "1";
+                PlayerPrefs.SetInt("YizziHideFaceOnlyCosm", fpvHideFaceOnlyCosmetics ? 1 : 0);
+            }
+            if (Has("hideCamModel", out val))     SetHideCameraModelFromFeed(val == "1");
+            if (Has("camDisconnect", out val))
+            {
+                camDisconnect = val == "1";
+                PlayerPrefs.SetInt("YizziCamDis", camDisconnect ? 1 : 0);
+            }
+            if (Has("lockSummon", out val))       lockSummon = val == "1";
+            if (Has("minDist", out val))          minDist = Mathf.Clamp(Settings.ParseFloat(val, minDist), FpMinDistMin, FpMinDistMax);
+            if (Has("fpSpeedLevel", out val) && int.TryParse(val, out int lvl)) fpspeed = Mathf.Clamp(lvl, 1, 10) / 100f;
+            if (Has("tpvMode", out val))          TPVMode = val == "FRONT" ? TPVModes.FRONT : TPVModes.BACK;
+            if (Has("followHeadRot", out val))    followheadrot = val == "1";
+            if (Has("ntHideFromCam", out val))
+            {
+                bool hide = val == "1";
+                if (Comps.NameTagManager.Instance != null) Comps.NameTagManager.Instance.SetHideFromCamera(hide);
+                else PlayerPrefs.SetInt("YizziNtHideFromCam", hide ? 1 : 0);
+            }
+            PlayerPrefs.Save();
+
+            if (GenLockSummonText != null) GenLockSummonText.text = lockSummon ? "LOCK SUM:ON" : "LOCK SUM:OFF";
+            SyncCameraPageTexts();
+            SyncGeneralPageStatusTexts();
+            SyncMiscPageTexts();
+        }
+
+        /// <summary>The player's up: flipped or tilted by gravity zones (e.g. reverse gravity).</summary>
+        static Vector3 PlayerUp
+        {
+            get
+            {
+                Vector3 up = GorillaLocomotion.GTPlayerTransform.Up;
+                return up.sqrMagnitude > 0.5f ? up : Vector3.up;
+            }
+        }
+
+        /// <summary>The player's size (1 = normal; smaller when shrunk).</summary>
+        static float PlayerScale
+        {
+            get
+            {
+                var p = Player.Instance;
+                float s = p != null ? p.scale : 1f;
+                return s > 0.01f ? s : 1f;
+            }
+        }
+
+        /// <summary>The head's facing turned only about the player's up (no pitch or roll).</summary>
+        static Quaternion YawOnly(Quaternion rot)
+        {
+            Vector3 up  = PlayerUp;
+            Vector3 fwd = rot * Vector3.forward;
+            Vector3 flat = Vector3.ProjectOnPlane(fwd, up);
+            if (flat.sqrMagnitude < 1e-6f)   // looking straight up/down: the head's top points the other way
+                flat = Vector3.ProjectOnPlane(rot * Vector3.up, up) * (Vector3.Dot(fwd, up) > 0f ? -1f : 1f);
+            return flat.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(flat, up) : rot;
+        }
+
+        /// <summary>The head's facing without roll, and without pitch while looking up; looking
+        /// down keeps its pitch.</summary>
+        static Quaternion YawAndDownPitch(Quaternion rot)
+        {
+            Vector3 up  = PlayerUp;
+            Vector3 fwd = rot * Vector3.forward;
+            Quaternion yaw = YawOnly(rot);
+            if (Vector3.Dot(fwd, up) >= 0f) return yaw;
+            Vector3 right = yaw * Vector3.right;
+            Vector3 down  = Vector3.ProjectOnPlane(fwd, right);
+            if (down.sqrMagnitude < 1e-6f) return yaw;
+            down.Normalize();
+            return Quaternion.LookRotation(down, Vector3.Cross(down, right));
+        }
+
+        /// <summary>Direction of the forward camera offset: follows the head left/right and down,
+        /// but not up or tilting, so looking down still leans the view forward over the body.</summary>
         Vector3 FpvOffsetForward() =>
-            FirstPersonCameraGO != null ? YawOnly(FirstPersonCameraGO.transform.rotation) * Vector3.forward : Vector3.forward;
+            FirstPersonCameraGO != null ? YawAndDownPitch(FirstPersonCameraGO.transform.rotation) * Vector3.forward : Vector3.forward;
+
+        /// <summary>The first-person lens offset from the eyes, sized to the player.</summary>
+        Vector3 FpvOffset() =>
+            (PlayerUp * fpvOffsetY + FpvOffsetForward() * fpvOffsetZ) * PlayerScale + FpvPivotCorrection();
 
         // Eye point relative to the neck pivot, in head space (metres).
         static readonly Vector3 EyeFromNeck = new Vector3(0f, 0.11f, 0.08f);
         const float NeckCorrectionFullAt = 0.05f;
 
         /// <summary>Added to the eye position when an offset is set: cancels the arc the eyes make
-        /// around the neck when pitching/rolling the head, so the offset camera only turns in place
-        /// (head movement and left/right turning still move it). Fades in with the offset size so
+        /// around the neck when looking up or tilting the head, so the offset camera only turns in
+        /// place (head movement, turning and looking down still move it). Fades in with the offset size so
         /// a zero offset is plain first person.</summary>
         Vector3 FpvPivotCorrection()
         {
@@ -1094,7 +1472,7 @@ namespace YizziCamModV2
             float w = Mathf.Clamp01(Mathf.Max(Mathf.Abs(fpvOffsetY), Mathf.Abs(fpvOffsetZ)) / NeckCorrectionFullAt);
             if (w <= 0f) return Vector3.zero;
             var rot = FirstPersonCameraGO.transform.rotation;
-            return w * (YawOnly(rot) * EyeFromNeck - rot * EyeFromNeck);
+            return w * PlayerScale * (YawAndDownPitch(rot) * EyeFromNeck - rot * EyeFromNeck);
         }
 
         // ── Lock summon: turns with the head left/right; height and tilt stay fixed ─

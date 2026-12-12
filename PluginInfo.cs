@@ -1,9 +1,9 @@
 namespace YizziCamModV2
 {
-    public static class PluginInfo
+    // Version comes from <Version> in YizziCamModV2.csproj (generated at build time).
+    public static partial class PluginInfo
     {
         public const string GUID = "com.yizzi.cammodv2";
-        public const string Name = "YizziCamModV2";
-        public const string Version = "1.0.9";
+        public const string Name = "YizziCamModReimagend";
     }
 }

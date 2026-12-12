@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using BepInEx;
 
@@ -7,34 +9,44 @@ namespace YizziCamModV2
     {
         private static string FilePath => ModPaths.File("YizziCamMod.cfg");
 
-        public static void Save(int viewMode, float fov, bool watermark, float smoothing,
-            int timePreset, bool rain, float nearClip, int summonInputMode, bool fpvRawRotation,
-            bool fpvClipping,
-            bool ntEnabled, bool ntShowName, bool ntShowPlatform, bool ntPlatformAsImg,
-            bool ntShowFps, bool ntShowPing, bool ntShowJoin, float ntMaxDist, float ntFloatHeight)
+        /// <summary>Written by the auto-save; its presence means the file holds every setting.</summary>
+        public const string FormatKey = "settingsFormat";
+
+        public static string Num(float v, string format) => v.ToString(format, CultureInfo.InvariantCulture);
+
+        /// <summary>Parses numbers written in either "0.5" or older locale "0,5" form.</summary>
+        public static float ParseFloat(string v, float fallback) =>
+            float.TryParse(v.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out float f) ? f : fallback;
+
+        public static Dictionary<string, string> ReadAll()
         {
-            using (StreamWriter sw = new StreamWriter(FilePath))
+            var values = new Dictionary<string, string>();
+            try
             {
-                sw.WriteLine("viewMode=" + viewMode);
-                sw.WriteLine("fov=" + fov.ToString("F2"));
-                sw.WriteLine("watermark=" + (watermark ? "1" : "0"));
-                sw.WriteLine("smoothing=" + smoothing.ToString("F4"));
-                sw.WriteLine("timePreset=" + timePreset);
-                sw.WriteLine("rain=" + (rain ? "1" : "0"));
-                sw.WriteLine("nearClip=" + nearClip.ToString("F4"));
-                sw.WriteLine("summonMode=" + summonInputMode);
-                sw.WriteLine("fpvRawRotation=" + (fpvRawRotation ? "1" : "0"));
-                sw.WriteLine("fpvClipping=" + (fpvClipping ? "1" : "0"));
-                sw.WriteLine("ntEnabled=" + (ntEnabled ? "1" : "0"));
-                sw.WriteLine("ntShowName=" + (ntShowName ? "1" : "0"));
-                sw.WriteLine("ntShowPlatform=" + (ntShowPlatform ? "1" : "0"));
-                sw.WriteLine("ntPlatformAsImg=" + (ntPlatformAsImg ? "1" : "0"));
-                sw.WriteLine("ntShowFps=" + (ntShowFps ? "1" : "0"));
-                sw.WriteLine("ntShowPing=" + (ntShowPing ? "1" : "0"));
-                sw.WriteLine("ntShowJoin=" + (ntShowJoin ? "1" : "0"));
-                sw.WriteLine("ntMaxDist=" + ntMaxDist.ToString("F1"));
-                sw.WriteLine("ntFloatHeight=" + ntFloatHeight.ToString("F3"));
+                if (!File.Exists(FilePath)) return values;
+                foreach (string line in File.ReadAllLines(FilePath))
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    values[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                }
             }
+            catch { }
+            return values;
+        }
+
+        /// <summary>Replaces the settings file in one step so a crash mid-write can't leave it half written.</summary>
+        public static bool WriteAllText(string text)
+        {
+            try
+            {
+                string tmp = FilePath + ".tmp";
+                File.WriteAllText(tmp, text);
+                if (File.Exists(FilePath)) File.Delete(FilePath);
+                File.Move(tmp, FilePath);
+                return true;
+            }
+            catch { return false; }
         }
 
         public static bool Load(out int viewMode, out float fov, out bool watermark,
@@ -68,23 +80,19 @@ namespace YizziCamModV2
             if (!File.Exists(FilePath))
                 return false;
 
-            foreach (string line in File.ReadAllLines(FilePath))
+            foreach (var kv in ReadAll())
             {
-                string[] parts = line.Split('=');
-                if (parts.Length != 2) continue;
-                string key = parts[0].Trim();
-                string val = parts[1].Trim();
-
-                switch (key)
+                string val = kv.Value;
+                switch (kv.Key)
                 {
                     case "viewMode": int.TryParse(val, out viewMode); break;
                     case "fpv": if (val == "1") viewMode = 0; break;
-                    case "fov": float.TryParse(val, out fov); break;
+                    case "fov": fov = ParseFloat(val, fov); break;
                     case "watermark": watermark = val == "1"; break;
-                    case "smoothing": float.TryParse(val, out smoothing); break;
+                    case "smoothing": smoothing = ParseFloat(val, smoothing); break;
                     case "timePreset": int.TryParse(val, out timePreset); break;
                     case "rain": rain = val == "1"; break;
-                    case "nearClip": float.TryParse(val, out nearClip); break;
+                    case "nearClip": nearClip = ParseFloat(val, nearClip); break;
                     case "useF6": legacyUseF6 = val == "1"; break;
                     case "summonMode":
                         if (int.TryParse(val, out int sm))
@@ -102,8 +110,8 @@ namespace YizziCamModV2
                     case "ntShowFps": ntShowFps = val == "1"; break;
                     case "ntShowPing": ntShowPing = val == "1"; break;
                     case "ntShowJoin": ntShowJoin = val == "1"; break;
-                    case "ntMaxDist": float.TryParse(val, out ntMaxDist); break;
-                    case "ntFloatHeight": float.TryParse(val, out ntFloatHeight); break;
+                    case "ntMaxDist": ntMaxDist = ParseFloat(val, ntMaxDist); break;
+                    case "ntFloatHeight": ntFloatHeight = ParseFloat(val, ntFloatHeight); break;
                 }
             }
             if (!parsedSummonMode && legacyUseF6.HasValue)

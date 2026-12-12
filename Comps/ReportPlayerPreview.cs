@@ -26,8 +26,11 @@ namespace YizziCamModV2.Comps
         const float FrameMargin = 1.3f;
         const float TurnSpeedDegPerSec = 540f;
 
-        // Far outside any Gorilla Tag map and beyond every game camera's far plane.
-        static readonly Vector3 StageOrigin = new Vector3(3000f, -3000f, 3000f);
+        // Far outside any Gorilla Tag map and beyond every game camera's far plane. Above the
+        // map, not below it: the game's shaders tint anything under the zone's water plane.
+        static readonly Vector3 StageOrigin = new Vector3(3000f, 3000f, 3000f);
+        static readonly int WaterPlaneProp = Shader.PropertyToID("_GlobalMainWaterSurfacePlane");
+        static readonly Vector4 WaterPlaneFarBelow = new Vector4(0f, 1f, 0f, 10000f);
         static readonly Color Background = new Color(0.06f, 0.06f, 0.08f, 1f);
 
         sealed class Pair
@@ -147,6 +150,8 @@ namespace YizziCamModV2.Comps
             _nextRender = Time.unscaledTime + RenderInterval;
 
             _cam.enabled = false;
+            Vector4 waterPlane = Shader.GetGlobalVector(WaterPlaneProp);
+            Shader.SetGlobalVector(WaterPlaneProp, WaterPlaneFarBelow);
             try { _cam.Render(); }
             catch (System.Exception ex)
             {
@@ -154,6 +159,7 @@ namespace YizziCamModV2.Comps
                     .LogWarning("Report preview render failed: " + ex.Message);
                 _nextRender = Time.unscaledTime + 2f;
             }
+            finally { Shader.SetGlobalVector(WaterPlaneProp, waterPlane); }
         }
 
         public void Dispose()

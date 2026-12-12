@@ -2097,10 +2097,12 @@ namespace YizziCamModV2.Comps
         {
             if (string.IsNullOrEmpty(platform)) return;
 
+            var rig = FindRigForActorStatic(actorNumber);
+            if (OwnsSteamLoginItem(rig)) platform = "STEAM";
+
             _actorOriginationPlatform[actorNumber] = platform;
             _platformLookupDone.Add(actorNumber);
 
-            var rig = FindRigForActorStatic(actorNumber);
             if (rig != null) NameTagManager.SetCachedPlatform(rig, platform);
 
             if (Instance != null && Instance._detailActorNumber == actorNumber
@@ -2430,6 +2432,26 @@ namespace YizziCamModV2.Comps
             return result;
         }
 
+        static readonly System.Reflection.FieldInfo _ownedCosmeticsField =
+            typeof(VRRig).GetField("_playerOwnedCosmetics",
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+
+        /// <summary>
+        /// Steam accounts own the Steam first-login reward item ("S. FIRST LOGIN"); it can't be
+        /// owned from Quest. Its absence proves nothing (the list may not have loaded yet).
+        /// PlayFab often reports Steam players as Quest (they share the custom-id login), so
+        /// this overrides it.
+        /// </summary>
+        internal static bool OwnsSteamLoginItem(VRRig rig)
+        {
+            if (rig == null || _ownedCosmeticsField == null) return false;
+            try
+            {
+                return _ownedCosmeticsField.GetValue(rig) is HashSet<string> owned && owned.Contains("S. FIRST LOGIN");
+            }
+            catch { return false; }
+        }
+
         static string DetectPlatform(int actorNumber)
         {
             // Ensures the per-player ping patch set is installed (used elsewhere).
@@ -2439,8 +2461,14 @@ namespace YizziCamModV2.Comps
             if (player == null)
                 return GuessRemainderForKnownRemotePlayer(null);
 
-            // Cosmetics/PlayFab-derived platform cache on the rig (authoritative once set)
             var rig2 = FindRigForActor(actorNumber);
+            if (OwnsSteamLoginItem(rig2))
+            {
+                NameTagManager.SetCachedPlatform(rig2, "STEAM");
+                return "STEAM";
+            }
+
+            // Cosmetics/PlayFab-derived platform cache on the rig (authoritative once set)
             var cachedPlatform = NameTagManager.GetCachedPlatform(rig2);
             if (!string.IsNullOrEmpty(cachedPlatform))
                 return cachedPlatform;
