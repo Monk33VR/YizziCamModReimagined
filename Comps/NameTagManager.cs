@@ -280,9 +280,9 @@ namespace YizziCamModV2.Comps
             if (dt.HasValue)
             {
                 DateTime d = dt.Value.Kind == DateTimeKind.Utc ? dt.Value.ToLocalTime() : dt.Value;
-                return "JOINED: " + d.ToString("dd/MMM/yyyy", CultureInfo.InvariantCulture);
+                return d.ToString("dd/MMM/yyyy", CultureInfo.InvariantCulture);
             }
-            return gaveUp ? "JOINED: N/A" : "JOINED: ...";
+            return gaveUp ? "N/A" : "...";
         }
 
         static void RequestAccountCreated(string playFabId)

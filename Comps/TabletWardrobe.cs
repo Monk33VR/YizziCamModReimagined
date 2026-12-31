@@ -125,8 +125,51 @@ namespace YizziCamModV2.Comps
             var cc = CosmeticsController.instance;
             if (cc == null || !CosmeticsController.CanScrollOutfits())
                 return;
+            if (!OutfitColorWouldSync(cc, forward))
+            {
+                if (SummaryText != null)
+                    SummaryText.text = "OUTFIT HAS A\nDIFFERENT COLOR\n\nSWITCH IT NEAR A\nWARDROBE SO OTHERS\nSEE THE NEW COLOR";
+                return;
+            }
             cc.PressWardrobeScrollOutfit(forward);
             RefreshDisplay();
+        }
+
+        // Other players only accept a color change while the sender stands near a wardrobe or
+        // on the friend-join pad. Switching outfits elsewhere would send the new outfit but keep
+        // the old color for everyone else (a fur tinted with the previous outfit's color), so an
+        // outfit with a different color is only switched to where the color goes through.
+        static readonly System.Reflection.FieldInfo SavedColorsField =
+            typeof(CosmeticsController).GetField("savedColors", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        static readonly System.Reflection.FieldInfo MaxOutfitsField =
+            typeof(CosmeticsController).GetField("maxOutfits", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+
+        static bool OutfitColorWouldSync(CosmeticsController cc, bool forward)
+        {
+            try
+            {
+                if (!Photon.Pun.PhotonNetwork.InRoom || ColorChangeAccepted()) return true;
+                var colors = SavedColorsField?.GetValue(cc) as Vector3[];
+                int max = MaxOutfitsField != null ? (int)MaxOutfitsField.GetValue(null) : -1;
+                if (colors == null || max <= 0 || colors.Length < max) return true;
+                int cur  = CosmeticsController.SelectedOutfit;
+                int next = forward ? (cur + 1) % max : (cur - 1 + max) % max;
+                var rig = VRRig.LocalRig;
+                if (rig == null) return true;
+                Color now = rig.playerColor;
+                Vector3 want = colors[next];
+                return Mathf.Abs(want.x - now.r) < 0.01f && Mathf.Abs(want.y - now.g) < 0.01f && Mathf.Abs(want.z - now.b) < 0.01f;
+            }
+            catch { return true; }
+        }
+
+        static bool ColorChangeAccepted()
+        {
+            var me = Photon.Pun.PhotonNetwork.LocalPlayer;
+            if (me == null) return true;
+            if (CosmeticWardrobeProximityDetector.IsUserNearWardrobe(me.ActorNumber)) return true;
+            var pad = GorillaComputer.instance != null ? GorillaComputer.instance.friendJoinCollider : null;
+            return pad != null && !string.IsNullOrEmpty(me.UserId) && pad.playerIDsCurrentlyTouching.Contains(me.UserId);
         }
 
         public void RefreshDisplay()

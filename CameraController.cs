@@ -1110,6 +1110,7 @@ namespace YizziCamModV2
             SyncCameraPageTexts();
             SyncGeneralPageStatusTexts();
 
+            InitCameraModelExtras();
             LinkOverlayCameras();
             init = true;
         }
@@ -2011,6 +2012,9 @@ namespace YizziCamModV2
             if (ThemesPage != null && ThemesPage.activeSelf) ThemesPage.SetActive(false);
             if (MusicPage != null && MusicPage.activeSelf) MusicPage.SetActive(false);
             if (NameTagsPage != null && NameTagsPage.activeSelf) NameTagsPage.SetActive(false);
+            if (ProfilePage != null && ProfilePage.activeSelf) ProfilePage.SetActive(false);
+            if (CameraModelPage != null && CameraModelPage.activeSelf) CameraModelPage.SetActive(false);
+            if (UpdatePage != null && UpdatePage.activeSelf) UpdatePage.SetActive(false);
             if (PinSelectorPage != null && PinSelectorPage.activeSelf) PinSelectorPage.SetActive(false);
             if (ReportPage != null && ReportPage.activeSelf)
             {
@@ -2228,6 +2232,9 @@ namespace YizziCamModV2
             if (ThemesPage != null && ThemesPage.activeSelf) ThemesPage.SetActive(false);
             if (MusicPage != null && MusicPage.activeSelf) MusicPage.SetActive(false);
             if (NameTagsPage != null && NameTagsPage.activeSelf) NameTagsPage.SetActive(false);
+            if (ProfilePage != null && ProfilePage.activeSelf) ProfilePage.SetActive(false);
+            if (CameraModelPage != null && CameraModelPage.activeSelf) CameraModelPage.SetActive(false);
+            if (UpdatePage != null && UpdatePage.activeSelf) UpdatePage.SetActive(false);
             if (ReportPage != null && ReportPage.activeSelf) ReportPage.SetActive(false);
             if (FakeCameraGO.activeSelf) FakeCameraGO.SetActive(false);
         }
@@ -2680,6 +2687,10 @@ namespace YizziCamModV2
             if (rpComp == null) rpComp = ReportPage.AddComponent<TabletReport>();
             rpComp.Init(ReportPage.transform, backTemplate);
 
+            CameraModelPage = CreateSubPage(backTemplate, "CameraModelPage", "CMBackButton", "CAMERA MODEL");
+            PopulateCameraModelPage(CameraModelPage, backTemplate);
+            BuildUpdatePage(backTemplate);
+
             // ── Pin Selector Page ──────────────────────────────────────────────────
             // Same grid layout as Extra Options but pressing a button pins it and
             // returns to the home page instead of navigating to the page.
@@ -3012,10 +3023,10 @@ namespace YizziCamModV2
         void PopulateGeneralPage(GameObject page, GameObject btnTemplate)
         {
             // ── Layout ────────────────────────────────────────────────────────────────
-            // Row 1: WATERMARK · SUMMON KEY · HIDE CAM
+            // Row 1: WATERMARK · SUMMON KEY · HIDE CAM    · CAM MODEL
             // Row 2: CAM DIS   · LOCK SUMMON · PROFILE
-            // Both rows share the same three columns, 0.40 apart, so status labels
-            // (font 18, ≤ 11 chars) never reach the neighbouring column.
+            // Four columns 0.33 apart; status labels (font 16, ≤ 10 chars) stay
+            // inside their own column.
             var bp = btnTemplate.transform.localPosition;
 
             const float rowTopBtn    =  0.56f;
@@ -3024,15 +3035,15 @@ namespace YizziCamModV2
             const float rowBotBtn    =  0.19f;
             const float rowBotStatus =  0.05f;
 
-            float[] topZ = { -0.28f, -0.68f, -1.08f };
+            float[] topZ = { -0.25f, -0.58f, -0.91f, -1.24f };
             float[] botZ = topZ;
 
             // ── Horizontal divider ────────────────────────────────────────────────────
             {
                 var hLine = GameObject.CreatePrimitive(PrimitiveType.Cube);
                 hLine.transform.SetParent(page.transform, false);
-                hLine.transform.localPosition = bp + new Vector3(0f, divider1Y, -0.68f);
-                hLine.transform.localScale    = new Vector3(0.01f, 0.01f, 1.1f);
+                hLine.transform.localPosition = bp + new Vector3(0f, divider1Y, -0.745f);
+                hLine.transform.localScale    = new Vector3(0.01f, 0.01f, 1.2f);
                 hLine.GetComponent<MeshRenderer>().material.color = TabletLabelYellow;
                 Destroy(hLine.GetComponent<Collider>());
             }
@@ -3049,7 +3060,7 @@ namespace YizziCamModV2
                 btn.AddComponent<YzGButton>();
                 var canvas = CreateStatusCanvas(page, btnTemplate,
                     new Vector3(-0.02f, yStatus, z));
-                canvas.fontSize = 18;
+                canvas.fontSize = 16;
                 statusField = canvas;
                 canvas.text = statusText;
             }
@@ -3076,6 +3087,10 @@ namespace YizziCamModV2
                 ref GenHideCamText,
                 hideCameraModelFromFeed ? "CAM:HIDDEN" : "CAM:SHOWN");
 
+            MakeGenBtn("CamModelBtn", "CAM\nMODEL",
+                rowTopBtn, rowTopStatus, topZ[3],
+                ref GenCamModelText, CamThemes.ShortLabel(EffectiveCamTheme));
+
             // ── Row 2 ─────────────────────────────────────────────────────────────────
             MakeGenBtn("GenCamDisBtn", "CAM\nDIS.",
                 rowBotBtn, rowBotStatus, botZ[0],
@@ -3096,7 +3111,7 @@ namespace YizziCamModV2
                 Buttons.Add(profBtn);
                 profBtn.AddComponent<YzGButton>();
                 var canvas = CreateStatusCanvas(page, btnTemplate, new Vector3(-0.02f, rowBotStatus, botZ[2]));
-                canvas.fontSize = 18;
+                canvas.fontSize = 16;
                 canvas.text = "SLOT: NONE";
                 GenProfileText = canvas;
             }

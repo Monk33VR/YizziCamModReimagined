@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>CS0618;CS0649</NoWarn>
     <!-- The mod's version: shown by BepInEx ("Loading [YizziCamModReimagend x.y.z]") and in the DLL. -->
-    <Version>2.3.1</Version>
+    <Version>2.4.0</Version>
   </PropertyGroup>
 
   <Target Name="GeneratePluginVersion" BeforeTargets="BeforeCompile;CoreCompile">
@@ -103,6 +103,10 @@
     </Reference>
     <Reference Include="UnityEngine.AudioModule">
       <HintPath>$(ManagedDir)\UnityEngine.AudioModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UnityWebRequestModule">
+      <HintPath>$(ManagedDir)\UnityEngine.UnityWebRequestModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>

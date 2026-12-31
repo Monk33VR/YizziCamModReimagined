@@ -43,6 +43,10 @@ BepInEx\plugins\YizziCamModReimagend\
 * **Camera POV** — FLIP enters the view through the camera lens
 * Grab handles (right hand on right handle, left hand on left handle)
 * Adjustable FOV, Near Clip (clean 0.01 steps) and Smoothing
+* **See other players' cameras** — players with the mod see each other's camera models (both directions can be turned off)
+* **Camera model themes** — 11 holiday and season looks, picked by hand or automatically by date
+* **Camera model size** — 0.5× to 2×
+* **Update prompt** — tells you in-game when a newer version is out
 * **Camera profiles** — 4 save/load slots
 * **Custom summon button** — bind any controller button, including left/right stick click
 * Weather and Time control (Tab Menu)
@@ -50,7 +54,7 @@ BepInEx\plugins\YizziCamModReimagend\
 * **Wardrobe page** — saved outfits, browse categories and pages, wear slots 1–3, hand side, and a Hat/Face View toggle for seeing your own hat/face cosmetics in first person
 * **Name Tags page** — toggle name tags and customize display (join date shown as DAY/MONTH/YEAR, e.g. 23/Dec/2022)
 * **Music / Now Playing page** — shows the current song from Spotify, YouTube or any Windows media player
-* **General settings page** — Watermark, Summon Key, Camera Disconnect, Lock Summon, Hide Camera Model
+* **General settings page** — Watermark, Summon Key, Camera Disconnect, Lock Summon, Hide Camera Model, Camera Model (size, themes, sharing)
 * Save settings button (FOV, TPV, etc.) in Tab Menu
 * Lobby Hop button
 

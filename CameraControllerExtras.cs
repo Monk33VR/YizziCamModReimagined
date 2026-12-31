@@ -145,7 +145,7 @@ namespace YizziCamModV2
 
         Vector3 ClippedLensPos(Vector3 pos)
         {
-            if (!fpvClipping) return pos;
+            if (!fpvClipping) { _clipPulling = false; return pos; }
             if (!_clipInitialized) { _clipCurrentPos = pos; _clipVelocity = Vector3.zero; _clipInitialized = true; }
 
             if (Time.frameCount != _clipFrame)
@@ -161,9 +161,18 @@ namespace YizziCamModV2
                     _clipCurrentPos = pos;
                     _clipVelocity = Vector3.zero;
                 }
+                float lag = (_clipCurrentPos - pos).magnitude / PlayerScale;
+                _clipPulling = lag > (_clipPulling ? ClipShowHeadOff : ClipShowHeadOn);
             }
             return _clipCurrentPos;
         }
+
+        // While clipping holds the lens away from the eyes the head is shown again, even with
+        // Hide Head on (two thresholds so it doesn't flicker at the edge; metres at normal size).
+        bool _clipPulling;
+        const float ClipShowHeadOn = 0.04f, ClipShowHeadOff = 0.02f;
+
+        bool HideHeadNow => fpvHideHead && !_clipPulling;
 
         // ── Camera POV mode ───────────────────────────────────────────────────────
         /// <summary>
@@ -187,7 +196,8 @@ namespace YizziCamModV2
         bool AnyTabletPageActive()
         {
             GameObject[] pages = { MainPage, MiscPage, ExtraPage, WardrobePage, WeatherTimePage, CameraClipPage,
-                                   GeneralPage, ThemesPage, ReportPage, MusicPage, PinSelectorPage, ProfilePage, NameTagsPage };
+                                   GeneralPage, ThemesPage, ReportPage, MusicPage, PinSelectorPage, ProfilePage, NameTagsPage,
+                                   CameraModelPage, UpdatePage };
             foreach (var p in pages)
                 if (p != null && p.activeSelf) return true;
             return false;
@@ -253,12 +263,13 @@ namespace YizziCamModV2
             {
                 Vector3 away = pos - target;
                 dist = away.magnitude;
-                if (dist > minDist && dist > 0.0001f)
+                float followDist = minDist * PlayerScale;
+                if (dist > followDist && dist > 0.0001f)
                 {
-                    // Glide toward the point minDist away from the player; higher speed = shorter glide.
+                    // Glide toward the point followDist away from the player; higher speed = shorter glide.
                     float t01 = (FpSpeedLevel - 1) / 9f;
                     float smoothTime = Mathf.Lerp(1.2f, 0.15f, t01);
-                    Vector3 goal = target + away / dist * minDist;
+                    Vector3 goal = target + away / dist * followDist;
                     CameraTablet.transform.position = Vector3.SmoothDamp(pos, goal, ref _fpFollowVel, smoothTime, Mathf.Infinity, dt);
                 }
                 else
@@ -439,6 +450,15 @@ namespace YizziCamModV2
         /// <summary>The lens sits at the player's head (head/cosmetics would block the view).</summary>
         bool FeedIsFirstPerson(Camera cam) => cam == _ccPreviewCam || fpv || CamDisHeadTracking;
 
+        /// <summary>The feed is filmed from the camera model's own lens.</summary>
+        bool LensOnTablet(Camera cam) =>
+            cam != null && CameraTablet != null && !tpv && !FeedIsFirstPerson(cam)
+            && (CameraTablet.transform.InverseTransformPoint(cam.transform.position) - tabletCamOrigLocalPos).sqrMagnitude < 0.25f;
+
+        /// <summary>Flipped: the lens looks back at the player through its own tablet and buttons.</summary>
+        bool LensFacesTablet(Camera cam) =>
+            LensOnTablet(cam) && Vector3.Dot(cam.transform.forward, CameraTablet.transform.forward) < 0f;
+
         void FeedBeginCameraRendering(ScriptableRenderContext ctx, Camera cam)
         {
             if (!init || !IsFeedCamera(cam)) return;
@@ -492,8 +512,10 @@ namespace YizziCamModV2
         void BeginFeedHide(Camera cam)
         {
             if (_feedHideActive) EndFeedHide();
-            bool hideRig = (fpvHideHead || fpvHideFaceCosmetics || fpvHideFaceOnlyCosmetics) && FeedIsFirstPerson(cam);
-            if (!hideRig && !hideCameraModelFromFeed) return;
+            bool hideRig = (HideHeadNow || fpvHideFaceCosmetics || fpvHideFaceOnlyCosmetics) && FeedIsFirstPerson(cam);
+            bool hideTablet = hideCameraModelFromFeed || LensFacesTablet(cam);
+            bool hideDecor = !hideTablet && LensOnTablet(cam) && _localSkin?.DecorRenderer != null;
+            if (!hideRig && !hideTablet && !hideDecor) return;
             _feedHideActive = true;
             try
             {
@@ -504,7 +526,8 @@ namespace YizziCamModV2
                     var online = GetOnlineLocalVRRig();
                     if (online != null && !ReferenceEquals(online, offline)) HideRigForFeed(online);
                 }
-                if (hideCameraModelFromFeed) HideTabletForFeed();
+                if (hideTablet) HideTabletForFeed();
+                else if (hideDecor) FeedHide(_localSkin.DecorRenderer);
             }
             catch { }
         }
@@ -530,7 +553,7 @@ namespace YizziCamModV2
         void HideRigForFeed(VRRig rig)
         {
             if (rig == null) return;
-            if (fpvHideHead)
+            if (HideHeadNow)
             {
                 bool headless = false;
                 var br = rig.bodyRenderer;
@@ -683,7 +706,7 @@ namespace YizziCamModV2
         {
             var ntm = Comps.NameTagManager.Instance;
             bool tags = ntm != null && ntm.ntEnabled && ntm.ntHideFromCamera && FeedHideLayerUsable;
-            bool want = hideCameraModelFromFeed && CameraTablet != null && FeedHideLayerUsable;
+            bool want = CameraTablet != null && (hideCameraModelFromFeed || LensFacesTablet(ThirdPersonCamera)) && FeedHideLayerUsable;
             if (!want)
             {
                 if (_feedCanvasLayerActive) RestoreFeedCanvasLayers();
@@ -952,6 +975,7 @@ namespace YizziCamModV2
             UpdateLockSummonAnchor();
             ReleaseUnheldTablet();
             KeepTabletPlayerSized();
+            UpdateCameraModelExtras();
             UpdateSettingsAutoSave();
         }
 
@@ -1083,7 +1107,7 @@ namespace YizziCamModV2
         }
 
         /// <summary>The tablet's scale for the player's current size.</summary>
-        Vector3 TabletScaleNow => _camTabletBaseScale * PlayerScale;
+        Vector3 TabletScaleNow => _camTabletBaseScale * (PlayerScale * camModelScale);
 
         // A held tablet already scales with the hand it is parented to.
         void KeepTabletPlayerSized()
@@ -1340,6 +1364,7 @@ namespace YizziCamModV2
             W("tpvMode", TPVMode.ToString());
             B("followHeadRot", followheadrot);
             W("summonMode", im.summonInputMode.ToString());
+            WriteCameraModelSettings(W);
             // World / UI
             B("watermark", ui.showWatermark);
             W("timePreset", ui.timePreset.ToString());
@@ -1394,6 +1419,7 @@ namespace YizziCamModV2
                 if (Comps.NameTagManager.Instance != null) Comps.NameTagManager.Instance.SetHideFromCamera(hide);
                 else PlayerPrefs.SetInt("YizziNtHideFromCam", hide ? 1 : 0);
             }
+            ApplyCameraModelSettings(s);
             PlayerPrefs.Save();
 
             if (GenLockSummonText != null) GenLockSummonText.text = lockSummon ? "LOCK SUM:ON" : "LOCK SUM:OFF";

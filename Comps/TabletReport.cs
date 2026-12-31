@@ -3165,7 +3165,7 @@ namespace YizziCamModV2.Comps
             _rigByActor.Clear();
         }
 
-        static VRRig FindRigForActor(int actorNumber)
+        internal static VRRig FindRigForActor(int actorNumber)
         {
             if (actorNumber <= 0) return null;
 

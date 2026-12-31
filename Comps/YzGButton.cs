@@ -375,6 +375,47 @@ namespace YizziCamModV2.Comps
                         CameraController.Instance.SyncGeneralPageStatusTexts();
                         CameraController.Instance.LastOpenPage = "general";
                         break;
+                    case "CamModelBtn":
+                        CameraController.Instance.GeneralPage.SetActive(false);
+                        CameraController.Instance.CameraModelPage.SetActive(true);
+                        CameraController.Instance.CameraModelPage.transform.Find("UnpinButton")?.gameObject.SetActive(false);
+                        CameraController.Instance.SyncCameraModelTexts();
+                        CameraController.Instance.LastOpenPage = "general";
+                        break;
+                    case "CMBackButton":
+                        CameraController.Instance.CameraModelPage.SetActive(false);
+                        CameraController.Instance.GeneralPage.SetActive(true);
+                        CameraController.Instance.SyncGeneralPageStatusTexts();
+                        CameraController.Instance.SyncCameraModelTexts();
+                        CameraController.Instance.LastOpenPage = "general";
+                        break;
+                    case "CMSizeDownBtn":
+                        CameraController.Instance.StepCamModelScale(-1);
+                        break;
+                    case "CMSizeUpBtn":
+                        CameraController.Instance.StepCamModelScale(1);
+                        break;
+                    case "CMSeeOthersBtn":
+                        CameraController.Instance.ToggleSeeOtherCams();
+                        break;
+                    case "CMShowMineBtn":
+                        CameraController.Instance.ToggleShowMyCam();
+                        break;
+                    case "CMThemePrevBtn":
+                        CameraController.Instance.StepCamTheme(-1);
+                        break;
+                    case "CMThemeNextBtn":
+                        CameraController.Instance.StepCamTheme(1);
+                        break;
+                    case "CMAutoThemeBtn":
+                        CameraController.Instance.ToggleCamThemeAuto();
+                        break;
+                    case "UpdLaterBtn":
+                        CameraController.Instance.AnswerUpdatePrompt(false);
+                        break;
+                    case "UpdYesBtn":
+                        CameraController.Instance.AnswerUpdatePrompt(true);
+                        break;
                     case "SaveSettsBtn":
                         {
                             FlashDone();
